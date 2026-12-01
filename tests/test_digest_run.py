@@ -370,3 +370,32 @@ def test_a_pending_digest_is_finished_before_new_posts_are_considered():
     assert send.calls[0]["idempotency_key"] == "digest-user1-pendingkey"
     assert [m[0] for m in convex.mutations] == ["digest:recordDigest"]  # no new begin
     assert [p["key"] for p in convex.mutations[0][1]["posts"]] == ["https://a.example.com/p/old"]
+
+
+# ---------------------------------------------------------------- size budget
+
+
+def test_epub_above_size_cap_is_split_into_multiple_sends():
+    """plan_send must be wired: an EPUB above max_message_bytes goes as multiple parts.
+    Without the wiring, send is called once with the full payload regardless of size.
+    """
+    convex = FakeConvex([_target()])
+    send = FakeSender()
+    # 512 bytes is smaller than any EPUB; forces splitting into several parts.
+    summary = run_digests(
+        convex=convex,
+        secret=SECRET,
+        http_get=lambda url: FEED_A,
+        send=send,
+        now=NOW,
+        clock=lambda: NOW,
+        max_message_bytes=512,
+    )
+    assert summary.sent == 1
+    # Without the size_budget wiring there would be exactly 1 send call.
+    assert len(send.calls) > 1
+    # Every filename carries a part counter (e.g. .001of007).
+    assert all("of" in call["filename"] for call in send.calls)
+    # Every idempotency key is unique so Resend deduplicates correctly.
+    keys = [call["idempotency_key"] for call in send.calls]
+    assert len(set(keys)) == len(keys)

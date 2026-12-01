@@ -34,7 +34,9 @@ def test_cover_handles_one_post_and_very_long_titles():
 
 def test_cover_is_deterministic_for_the_same_input():
     args = dict(day=date(2026, 11, 17), posts=_posts(3), publication_count=2, minutes=10)
-    assert render_cover(**args) == render_cover(**args)
+    first = render_cover(**args)
+    second = render_cover(**args)
+    assert first == second
 
 
 def test_epub_carries_the_cover_image():

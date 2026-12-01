@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         if: env.CONVEX_URL != '' && env.PIPELINE_SHARED_SECRET != '' && env.RESEND_API_KEY != ''
 
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v4
         if: env.CONVEX_URL != '' && env.PIPELINE_SHARED_SECRET != '' && env.RESEND_API_KEY != ''
         with:
           python-version: "3.11"
@@ -39,5 +39,5 @@ jobs:
       - name: Run digests
         if: env.CONVEX_URL != '' && env.PIPELINE_SHARED_SECRET != '' && env.RESEND_API_KEY != ''
         run: |
-          python -m pip install --quiet -e .
-          substack-kindle-digest
+          uv sync --frozen
+          uv run substack-kindle-digest

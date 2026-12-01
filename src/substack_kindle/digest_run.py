@@ -35,6 +35,7 @@ from . import http_transport, resend
 from .cover import CoverPost, render_cover
 from .job_epub import build_job_epub
 from .rss_fetch import fetch_posts, parse_feed
+from .size_budget import RESEND_MAX_MESSAGE_BYTES, plan_send
 from .whitelist_check import ensure_distinct_local_parts
 
 LOOKBACK_DAYS = 7
@@ -219,6 +220,7 @@ def _digest_one(
     send: SendFn,
     now: datetime,
     clock: Callable[[], datetime],
+    max_message_bytes: int = RESEND_MAX_MESSAGE_BYTES,
 ) -> str:
     user_id = str(target["userId"])
     ensure_distinct_local_parts(
@@ -292,16 +294,27 @@ def _digest_one(
         subtitle=f"{len(fresh)} posts from {publications} publications",
         cover_image=_cover(fresh, now, publications),
     )
-    try:
-        send(
-            epub_bytes=epub_bytes,
-            to=target["kindleEmail"],
-            from_=target["sender"],
-            filename=f"substack-digest-{now:%Y-%m-%d}.epub",
-            idempotency_key=digest_key,
+    plan = plan_send(
+        epub_bytes,
+        filename=f"substack-digest-{now:%Y-%m-%d}.epub",
+        max_message_bytes=max_message_bytes,
+    )
+    for idx, (part_bytes, part_filename) in enumerate(zip(plan.parts, plan.filenames), 1):
+        part_key = (
+            f"{digest_key}-p{idx:03d}of{plan.total_parts:03d}"
+            if plan.total_parts > 1
+            else digest_key
         )
-    except AlreadySent:
-        pass  # an earlier run sent this exact post set; record it now
+        try:
+            send(
+                epub_bytes=part_bytes,
+                to=target["kindleEmail"],
+                from_=target["sender"],
+                filename=part_filename,
+                idempotency_key=part_key,
+            )
+        except AlreadySent:
+            pass  # an earlier run sent this part; record it now
     issued = _ms(clock())
     convex.mutation(
         "digest:recordDigest",
@@ -333,6 +346,7 @@ def run_digests(
     send: SendFn,
     now: datetime | None = None,
     clock: Callable[[], datetime] | None = None,
+    max_message_bytes: int = RESEND_MAX_MESSAGE_BYTES,
 ) -> DigestRunSummary:
     clock = clock or (lambda: datetime.now(UTC))
     now = now or clock()  # the content window; signing uses clock() per call
@@ -352,6 +366,7 @@ def run_digests(
                 send=send,
                 now=now,
                 clock=clock,
+                max_message_bytes=max_message_bytes,
             )
         except Exception as exc:  # one user must not stop the rest
             summary.failed += 1
