@@ -1,5 +1,8 @@
 # substack-kindle
 
+## PRD
+The official PRD is here: https://docs.google.com/document/d/1F4qPDcvFxCcXtYPgc2ClKo57AFJbjyIQfp5dCQ6EhGE/edit?tab=t.0#heading=h.bfjlevvhxo1q
+
 Newsletter-to-Kindle service. Reads free Substacks from their canonical RSS feeds,
 converts them to EPUB deterministically, and delivers them to a Kindle via Resend.
 
