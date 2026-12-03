@@ -13,16 +13,15 @@ Regression tests:
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from substack_kindle.substack_connect import (
-    ConnectResult,
     Subscription,
     _check_full_text,
     _load_profile_name,
+    _merge_private_feeds,
     _parse_subscriptions,
     _save_profile_name,
     _write_feeds,
@@ -35,7 +34,9 @@ from substack_kindle.substack_connect import (
 SAMPLE_SUBS_JSON = """{
   "subscriptions": [
     {"publication": {"name": "Ben Thompson", "subdomain": "stratechery", "custom_domain": null}},
-    {"publication": {"name": "Seth Godin", "subdomain": "seths-blog", "custom_domain": "seths.blog"}},
+    {"publication": {
+      "name": "Seth Godin", "subdomain": "seths-blog", "custom_domain": "seths.blog"
+    }},
     {"publication": {"name": "Ben Thompson", "subdomain": "stratechery", "custom_domain": null}}
   ]
 }"""
@@ -83,8 +84,8 @@ def test_check_full_text_short_body_is_false():
     assert _check_full_text(PREVIEW_XML) is False
 
 
-def test_check_full_text_no_content_encoded_is_false():
-    assert _check_full_text(NO_CONTENT_XML) is False
+def test_check_full_text_no_content_encoded_is_none():
+    assert _check_full_text(NO_CONTENT_XML) is None
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +200,11 @@ async def test_idempotency_sync_twice_stores_each_feed_once():
     for _run in range(2):
         mock_kernel = _make_kernel_mock(subs_json)
         # Kernel is imported lazily inside _run_connect, so patch sys.modules.
-        with patch.dict("sys.modules", {"kernel": MagicMock(Kernel=lambda **kw: mock_kernel)}):
+        # Use a default arg to bind mock_kernel at definition time (avoids B023).
+        with patch.dict(
+            "sys.modules",
+            {"kernel": MagicMock(Kernel=lambda mk=mock_kernel, **kw: mk)},
+        ):
             result = await _run_connect(
                 "test-profile",
                 api_key="fake-key",
@@ -222,7 +227,7 @@ async def test_needs_auth_returns_code_2_and_no_subscriptions():
     from substack_kindle.substack_connect import _run_connect
 
     mock_kernel = _make_kernel_mock("{}", flow_status="NEEDS_AUTH")
-    with patch.dict("sys.modules", {"kernel": MagicMock(Kernel=lambda **kw: mock_kernel)}):
+    with patch.dict("sys.modules", {"kernel": MagicMock(Kernel=lambda mk=mock_kernel, **kw: mk)}):
         result = await _run_connect(
             "test-profile",
             api_key="fake-key",
@@ -255,7 +260,10 @@ async def test_log_scan_no_secrets_in_log_output(caplog):
     mock_kernel = _make_kernel_mock(subs_json)
 
     with caplog.at_level(logging.DEBUG, logger="substack_kindle.substack_connect"):
-        with patch.dict("sys.modules", {"kernel": MagicMock(Kernel=lambda **kw: mock_kernel)}):
+        with patch.dict(
+            "sys.modules",
+            {"kernel": MagicMock(Kernel=lambda mk=mock_kernel, **kw: mk)},
+        ):
             await _run_connect("test-profile", api_key="fake-key", out_file=None)
 
     full_log = caplog.text.lower()
@@ -263,3 +271,41 @@ async def test_log_scan_no_secrets_in_log_output(caplog):
         assert pattern not in full_log, (
             f"Log output contains forbidden pattern {pattern!r}:\n{caplog.text}"
         )
+
+
+# ---------------------------------------------------------------------------
+# _merge_private_feeds — private URLs must replace public ones
+# ---------------------------------------------------------------------------
+
+
+def test_merge_private_feeds_replaces_matching_public_feed():
+    subs = [
+        Subscription(
+            name="Stratechery",
+            subdomain="stratechery",
+            custom_domain=None,
+            feed_url="https://stratechery.substack.com/feed",
+        ),
+        Subscription(
+            name="Seth's Blog",
+            subdomain="seths-blog",
+            custom_domain=None,
+            feed_url="https://seths-blog.substack.com/feed",
+        ),
+    ]
+    private_feeds = [
+        "https://stratechery.substack.com/feed/private/SECRET123/rss",
+    ]
+    merged = _merge_private_feeds(subs, private_feeds)
+    assert len(merged) == 2
+    strat = next(s for s in merged if s.subdomain == "stratechery")
+    seth = next(s for s in merged if s.subdomain == "seths-blog")
+    assert strat.feed_url == "https://stratechery.substack.com/feed/private/SECRET123/rss"
+    assert seth.feed_url == "https://seths-blog.substack.com/feed"
+
+
+def test_merge_private_feeds_empty_private_list_is_identity():
+    subs = [
+        Subscription(name="A", subdomain="a", custom_domain=None, feed_url="https://a.substack.com/feed"),
+    ]
+    assert _merge_private_feeds(subs, []) == subs

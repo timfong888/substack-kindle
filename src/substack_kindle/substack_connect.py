@@ -46,6 +46,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -132,16 +133,56 @@ def _parse_subscriptions(raw: str) -> list[Subscription]:
     return out
 
 
-def _check_full_text(xml: str) -> bool:
-    """True when the first item in an RSS feed has substantial body text."""
+_PAYWALL_PHRASES = (
+    "paid subscribers only",
+    "upgrade to read",
+    "subscribe to read",
+    "this post is for paid subscribers",
+    "for paid subscribers",
+)
+
+
+def _check_full_text(xml: str) -> bool | None:
+    """Scan all RSS items for paid-post teasers.
+
+    Returns False if any item looks like a paid teaser (short body or paywall
+    phrase), True if every parseable item has substantial content, or None if
+    no items with <content:encoded> were found.
+    """
     import re
 
-    m = re.search(r"<content:encoded>(.*?)</content:encoded>", xml, re.DOTALL)
-    if not m:
-        return False
-    text = re.sub(r"<[^>]+>", "", m.group(1)).strip()
-    # "substantial" = more than a one-paragraph teaser (> 300 chars of visible text).
-    return len(text) > 300
+    items = re.findall(r"<item>.*?</item>", xml, re.DOTALL)
+    parsed = 0
+    for item in items:
+        m = re.search(r"<content:encoded>(.*?)</content:encoded>", item, re.DOTALL)
+        if not m:
+            continue
+        parsed += 1
+        text = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+        is_teaser = len(text) <= 300 or any(p in text.lower() for p in _PAYWALL_PHRASES)
+        if is_teaser:
+            return False
+    return True if parsed > 0 else None
+
+
+def _merge_private_feeds(
+    subscriptions: list[Subscription], private_feeds: list[str]
+) -> list[Subscription]:
+    """Return a new list with public feed URLs replaced by private ones where available."""
+    private_by_host: dict[str, str] = {}
+    for url in private_feeds:
+        netloc = urlparse(url.split("/feed/private/")[0]).netloc
+        private_by_host[netloc] = url
+
+    return [
+        Subscription(
+            name=sub.name,
+            subdomain=sub.subdomain,
+            custom_domain=sub.custom_domain,
+            feed_url=private_by_host.get(f"{sub.subdomain}.substack.com", sub.feed_url),
+        )
+        for sub in subscriptions
+    ]
 
 
 def _load_profile_name(state_file: Path) -> str | None:
@@ -273,21 +314,7 @@ async def _run_connect(
         )
 
         # 3. Merge private feeds over public ones where available.
-        private_by_host: dict[str, str] = {}
-        for url in private_feeds:
-            host = url.split("/feed/private/")[0].lstrip("https://")
-            # Strip www. prefix for matching.
-            private_by_host[host] = url
-
-        for sub in subscriptions:
-            host = f"{sub.subdomain}.substack.com"
-            if host in private_by_host:
-                sub = Subscription(
-                    name=sub.name,
-                    subdomain=sub.subdomain,
-                    custom_domain=sub.custom_domain,
-                    feed_url=private_by_host[host],
-                )
+        subscriptions = _merge_private_feeds(subscriptions, private_feeds)
 
         # 4. Check if one paid post delivers full text via public feed.
         if subscriptions:
