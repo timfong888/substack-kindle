@@ -22,6 +22,11 @@ dependencies = [
 [project.scripts]
 substack-kindle = "substack_kindle.cli:main"
 substack-kindle-digest = "substack_kindle.digest_run:main"
+substack-kindle-connect = "substack_kindle.substack_connect:main"
+
+[project.optional-dependencies]
+# Kernel browser automation (required for substack-kindle-connect only)
+kernel = ["kernel>=0.100"]
 
 [build-system]
 requires = ["hatchling"]
@@ -44,6 +49,7 @@ select = ["E", "F", "I", "UP", "B"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
+    "pytest-asyncio>=0.24",
     "ruff>=0.6",
     "trafilatura>=2.1.0",
 ]
