@@ -242,12 +242,15 @@ function KindleStep({ state }: { state: State }) {
 function SubscriptionsStep() {
   const subs = useQuery(api.subscriptions.list);
   const add = useAction(api.subscriptions.add);
+  const bulkAdd = useAction(api.subscriptions.bulkAdd);
   const search = useAction(api.subscriptions.search);
   const remove = useMutation(api.subscriptions.remove);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [hits, setHits] = useState<{ name: string; url: string }[]>([]);
+  const [bulkText, setBulkText] = useState("");
+  const [showBulk, setShowBulk] = useState(false);
 
   const addOne = async (value: string) => {
     setBusy(true);
@@ -265,6 +268,29 @@ function SubscriptionsStep() {
       setHits([]);
     } catch (e) {
       setMessage(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onBulkImport = async (e: FormEvent) => {
+    e.preventDefault();
+    const inputs = bulkText.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (inputs.length === 0) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const r = await bulkAdd({ inputs });
+      const parts: string[] = [];
+      if (r.added > 0) parts.push(`${r.added} added`);
+      if (r.exists > 0) parts.push(`${r.exists} already on your list`);
+      if (r.failed > 0) parts.push(`${r.failed} not found`);
+      if (r.full) parts.push("list is full — remaining items skipped");
+      setMessage(parts.join(", ") + ".");
+      setBulkText("");
+      setShowBulk(false);
+    } catch (err) {
+      setMessage(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -327,6 +353,30 @@ function SubscriptionsStep() {
         </ul>
       )}
       {message && <p role="status">{message}</p>}
+      <p style={{ margin: "10px 0 0" }}>
+        <button
+          type="button"
+          style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "#0066cc", fontSize: 14 }}
+          onClick={() => setShowBulk((v) => !v)}
+        >
+          {showBulk ? "▾ Hide bulk import" : "▸ Import a list (paste ~100 URLs)"}
+        </button>
+      </p>
+      {showBulk && (
+        <form onSubmit={onBulkImport} style={{ marginTop: 8 }}>
+          <textarea
+            aria-label="Paste one URL or Substack handle per line"
+            placeholder={"bytebytego\nhttps://www.lennysnewsletter.com\ngarymarcus"}
+            value={bulkText}
+            onChange={(e) => setBulkText(e.target.value)}
+            rows={6}
+            style={{ width: "100%", fontSize: 14, padding: "8px 10px", boxSizing: "border-box", fontFamily: "monospace" }}
+          />
+          <button type="submit" style={{ ...button, marginTop: 6 }} disabled={busy || !bulkText.trim()}>
+            {busy ? "Importing…" : "Import all"}
+          </button>
+        </form>
+      )}
       {subs && subs.length > 0 && (
         <ul style={{ paddingLeft: 16 }}>
           {subs.map((s) => (

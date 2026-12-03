@@ -169,6 +169,67 @@ export const add = action({
   },
 });
 
+export type BulkAddResult = {
+  added: number;
+  exists: number;
+  failed: number;
+  full: boolean;
+};
+
+/**
+ * Add multiple publications at once from a list of URLs or Substack handles.
+ * Each input is resolved to its RSS feed and stored once per unique feed URL.
+ * Duplicates within the batch and against existing subscriptions are silently skipped.
+ * Returns a summary of what happened.
+ */
+export const bulkAdd = action({
+  args: { inputs: v.array(v.string()) },
+  handler: async (ctx, { inputs }): Promise<BulkAddResult> => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (identity === null) throw new Error("Not signed in");
+    const account = await ctx.runQuery(internal.subscriptions.userIdForClerk, {
+      clerkUserId: identity.subject,
+    });
+    if (account === null) throw new Error("Your account isn't ready yet");
+    if (account.full) return { added: 0, exists: 0, failed: 0, full: true };
+    const { userId } = account;
+
+    const result: BulkAddResult = { added: 0, exists: 0, failed: 0, full: false };
+    // Deduplicate resolved feed URLs within this batch so we don't insert twice.
+    const seenFeedUrls = new Set<string>();
+
+    for (const raw of inputs) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      let feed: { feedUrl: string; title: string } | null = null;
+      try {
+        feed = await resolveFeed(trimmed);
+      } catch {
+        result.failed++;
+        continue;
+      }
+      if (feed === null) {
+        result.failed++;
+        continue;
+      }
+      if (seenFeedUrls.has(feed.feedUrl)) {
+        result.exists++;
+        continue;
+      }
+      seenFeedUrls.add(feed.feedUrl);
+      const status = await ctx.runMutation(internal.subscriptions.insert, { userId, ...feed });
+      if (status === "added") result.added++;
+      else if (status === "exists") result.exists++;
+      else {
+        // "full" — stop processing, any remaining items are dropped
+        result.full = true;
+        break;
+      }
+    }
+    return result;
+  },
+});
+
 type SearchHit = { name: string; url: string };
 
 /** Pull name + home URL out of Substack's search response; tolerant of shape changes. */
