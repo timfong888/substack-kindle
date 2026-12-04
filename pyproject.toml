@@ -17,6 +17,7 @@ dependencies = [
     # Production end-to-end CLI: RSS fetch + Resend REST.
     "httpx>=0.27",
     "pillow>=11",
+    "kernel>=0.158.0",
 ]
 
 [project.scripts]
