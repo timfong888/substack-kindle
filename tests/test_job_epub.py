@@ -307,11 +307,11 @@ def test_section_without_subheadings_has_flat_nav_entry():
     assert child_links == [], f"expected no child links, got {child_links}"
 
 
-# --- SAT-288: TOC sender prefix ---------------------------------------------------
+# --- SAT-288 / AC-14: TOC groups posts under their publication -------------------
 
 
-def test_toc_includes_sender_prefix_when_sender_is_set():
-    """TOC label must be 'Sender — Title' when sender is populated."""
+def test_toc_groups_posts_under_sender_when_sender_is_set():
+    """The publication is the TOC group label; the post link carries the bare title."""
     section = JobSection(
         title="Weekly Roundup",
         markdown="# Weekly Roundup\n\nBody.",
@@ -319,7 +319,10 @@ def test_toc_includes_sender_prefix_when_sender_is_set():
     )
     data = build_job_epub([section], book_title="Digest")
     top = _nav_top_links(data)
-    assert top[0][0] == "ByteByteGo — Weekly Roundup"
+    assert top[0][0] == "Weekly Roundup"
+    with zipfile.ZipFile(BytesIO(data)) as zf:
+        nav = zf.read(next(n for n in zf.namelist() if n.endswith("nav.xhtml"))).decode()
+    assert "ByteByteGo" in nav
 
 
 def test_toc_falls_back_to_title_only_when_sender_is_empty():

@@ -146,6 +146,19 @@ def _frontmatter_xhtml(book_title: str, subtitle: str) -> str:
     )
 
 
+def _group_by_publication(sections: list[JobSection]) -> list[JobSection]:
+    """Order sections so posts of one publication are adjacent (stable within a group)."""
+    ordered: list[JobSection] = []
+    placed: set[str] = set()
+    for section in sections:
+        if not section.sender:
+            ordered.append(section)
+        elif section.sender not in placed:
+            placed.add(section.sender)
+            ordered.extend(s for s in sections if s.sender == section.sender)
+    return ordered
+
+
 def build_job_epub(
     sections: list[JobSection],
     *,
@@ -198,13 +211,16 @@ def build_job_epub(
 
     chapters: list[epub.EpubHtml] = []
     toc_entries: list = []
+    # AC-14: the TOC groups posts by publication. Sections sharing a publication
+    # are kept together (first-appearance order); a section with no publication
+    # stays a flat top-level entry.
+    group_entries: dict[str, list] = {}
 
-    for index, section in enumerate(sections):
+    for index, section in enumerate(_group_by_publication(sections)):
         raw_html = _markdown.markdown(section.markdown, extensions=["extra"])
         processed_html, sub_headings = _post_process_html(raw_html)
 
-        toc_title = f"{section.sender} — {section.title}" if section.sender else section.title
-        chapter = epub.EpubHtml(title=toc_title, file_name=f"section_{index}.xhtml", lang="en")
+        chapter = epub.EpubHtml(title=section.title, file_name=f"section_{index}.xhtml", lang="en")
         header_html = _article_header_html(section.title, section.sender)
         chapter.content = _chapter_xhtml(section.title, header_html + processed_html)
         chapter.add_link(href=_CSS_FILE, rel="stylesheet", type="text/css")
@@ -222,9 +238,16 @@ def build_job_epub(
                 )
                 for anchor_id, text in sub_headings
             )
-            toc_entries.append((chapter, children))
+            entry: object = (chapter, children)
         else:
-            toc_entries.append(chapter)
+            entry = chapter
+        if not section.sender:
+            toc_entries.append(entry)
+        elif section.sender in group_entries:
+            group_entries[section.sender].append(entry)
+        else:
+            group_entries[section.sender] = [entry]
+            toc_entries.append((epub.Section(section.sender), group_entries[section.sender]))
 
     # NCX + Nav give both EPUB2 (Kindle) and EPUB3 readers a working TOC.
     # Frontmatter is intentionally absent from the TOC — it's a title page.
