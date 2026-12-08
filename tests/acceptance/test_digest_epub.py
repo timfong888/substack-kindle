@@ -11,6 +11,7 @@ import zipfile
 from datetime import date
 
 import pytest
+from ebooklib import epub
 from bs4 import BeautifulSoup
 
 from substack_kindle.digest_title import format_digest_title
@@ -114,3 +115,20 @@ def test_ncx_group_entry_points_at_its_first_post():
     }
     assert srcs["Pub A"] == srcs["Alpha One"] != ""
     assert srcs["Pub B"] == srcs["Beta One"] != ""
+
+
+def test_ebooklib_parses_the_toc_grouped_by_publication(tmp_path):
+    """AC-14 via the reader-facing parser named in the test plan."""
+    path = tmp_path / "digest.epub"
+    path.write_bytes(build_job_epub(SECTIONS, book_title=BOOK_TITLE, subtitle="Daily digest"))
+    toc = epub.read_epub(str(path)).toc
+
+    def label(node):
+        return (node[0] if isinstance(node, tuple) else node).title
+
+    groups = {
+        label(node): [label(c) for c in node[1] if label(c) in {s.title for s in SECTIONS}]
+        for node in toc
+        if isinstance(node, tuple)
+    }
+    assert groups == {"Pub A": ["Alpha One", "Alpha Two"], "Pub B": ["Beta One"]}
