@@ -11,8 +11,8 @@ import zipfile
 from datetime import date
 
 import pytest
-from ebooklib import epub
 from bs4 import BeautifulSoup
+from ebooklib import epub
 
 from substack_kindle.digest_title import format_digest_title
 from substack_kindle.job_epub import JobSection, build_job_epub
