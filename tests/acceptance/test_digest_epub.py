@@ -102,3 +102,15 @@ def test_chapters_keep_the_given_order_only_the_toc_is_grouped():
         for n in sorted(_chapter_files(zf), key=lambda n: int(n.split("_")[-1].split(".")[0]))
     ]
     assert titles == ["Alpha One", "Beta One", "Alpha Two"]
+
+
+def test_ncx_group_entry_points_at_its_first_post():
+    """Kindle reads toc.ncx: a group must link to a real chapter, its first post."""
+    zf = _build()
+    ncx = BeautifulSoup(zf.read("EPUB/toc.ncx"), "html.parser")
+    srcs = {
+        p.find("navlabel").get_text(strip=True): p.find("content")["src"]
+        for p in ncx.find_all("navpoint")
+    }
+    assert srcs["Pub A"] == srcs["Alpha One"] != ""
+    assert srcs["Pub B"] == srcs["Beta One"] != ""

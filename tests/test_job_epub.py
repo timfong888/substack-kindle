@@ -318,11 +318,8 @@ def test_toc_groups_posts_under_sender_when_sender_is_set():
         sender="ByteByteGo",
     )
     data = build_job_epub([section], book_title="Digest")
-    top = _nav_top_links(data)
-    assert top[0][0] == "Weekly Roundup"
-    with zipfile.ZipFile(BytesIO(data)) as zf:
-        nav = zf.read(next(n for n in zf.namelist() if n.endswith("nav.xhtml"))).decode()
-    assert "ByteByteGo" in nav
+    labels = [text for text, _ in _nav_top_links(data)]
+    assert labels == ["ByteByteGo", "Weekly Roundup"]  # group link, then its post
 
 
 def test_toc_falls_back_to_title_only_when_sender_is_empty():

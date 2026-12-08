@@ -234,7 +234,8 @@ def build_job_epub(
             group_entries[section.sender].append(entry)
         else:
             group_entries[section.sender] = [entry]
-            toc_entries.append((epub.Section(section.sender), group_entries[section.sender]))
+            group = epub.Section(section.sender, href=chapter.file_name)
+            toc_entries.append((group, group_entries[section.sender]))
 
     # NCX + Nav give both EPUB2 (Kindle) and EPUB3 readers a working TOC.
     # Frontmatter is intentionally absent from the TOC — it's a title page.
