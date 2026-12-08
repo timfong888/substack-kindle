@@ -146,19 +146,6 @@ def _frontmatter_xhtml(book_title: str, subtitle: str) -> str:
     )
 
 
-def _group_by_publication(sections: list[JobSection]) -> list[JobSection]:
-    """Order sections so posts of one publication are adjacent (stable within a group)."""
-    ordered: list[JobSection] = []
-    placed: set[str] = set()
-    for section in sections:
-        if not section.sender:
-            ordered.append(section)
-        elif section.sender not in placed:
-            placed.add(section.sender)
-            ordered.extend(s for s in sections if s.sender == section.sender)
-    return ordered
-
-
 def build_job_epub(
     sections: list[JobSection],
     *,
@@ -211,12 +198,12 @@ def build_job_epub(
 
     chapters: list[epub.EpubHtml] = []
     toc_entries: list = []
-    # AC-14: the TOC groups posts by publication. Sections sharing a publication
-    # are kept together (first-appearance order); a section with no publication
-    # stays a flat top-level entry.
+    # AC-14: only the TOC groups posts by publication (first-appearance order);
+    # chapters stay in the given order. A section with no publication stays a
+    # flat top-level entry.
     group_entries: dict[str, list] = {}
 
-    for index, section in enumerate(_group_by_publication(sections)):
+    for index, section in enumerate(sections):
         raw_html = _markdown.markdown(section.markdown, extensions=["extra"])
         processed_html, sub_headings = _post_process_html(raw_html)
 

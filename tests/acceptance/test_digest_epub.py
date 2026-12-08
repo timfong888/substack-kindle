@@ -93,3 +93,12 @@ def test_newsletters_own_h1_becomes_h2():
     h2 = with_heading[0].find("h2", string="Alpha heading")
     assert h2 is not None
     assert all("Alpha heading" not in h.get_text() for h in with_heading[0].find_all("h1"))
+
+
+def test_chapters_keep_the_given_order_only_the_toc_is_grouped():
+    zf = _build()
+    titles = [
+        BeautifulSoup(zf.read(n), "html.parser").find("h1").get_text()
+        for n in sorted(_chapter_files(zf), key=lambda n: int(n.split("_")[-1].split(".")[0]))
+    ]
+    assert titles == ["Alpha One", "Beta One", "Alpha Two"]
