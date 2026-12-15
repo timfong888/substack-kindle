@@ -361,6 +361,27 @@ def test_only_a_completed_idempotent_send_counts_as_already_sent():
     assert not is_already_sent(ResendError("Resend returned HTTP 500: internal_server_error"))
 
 
+def test_pending_digest_with_posts_gone_from_feed_is_a_failure_not_empty():
+    # Pending digest (posts sent but not recorded). The posts have since rolled out
+    # of the feed window. Without the fix, markNoDigest is called, advancing the
+    # daily slot without recording the original delivery — opening the door to a
+    # duplicate send when the posts reappear within the lookback window.
+    pending = {"digestKey": "digest-user1-pendingkey", "postKeys": ["https://a.example.com/p/old"]}
+    convex = FakeConvex([_target(deliveredKeys=[], pendingDigest=pending, feedUrls=[])])
+    send = FakeSender()
+    # Expect failure (FeedsUnavailable), not empty; no mutations must be called.
+    summary = run_digests(
+        convex=convex,
+        secret=SECRET,
+        http_get=lambda url: b"",
+        send=send,
+        now=NOW,
+        clock=lambda: NOW,
+    )
+    assert summary.failed == 1 and summary.empty == 0
+    assert convex.mutations == []  # daily slot and pending state stay intact
+
+
 def test_a_pending_digest_is_finished_before_new_posts_are_considered():
     # Earlier run: sent "old" but failed to record. Since then "fresh" appeared.
     pending = {"digestKey": "digest-user1-pendingkey", "postKeys": ["https://a.example.com/p/old"]}

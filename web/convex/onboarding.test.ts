@@ -114,7 +114,11 @@ describe("Kindle step", () => {
     await expect(as.mutation(api.account.requestDigest, {})).rejects.toThrow(/Kindle/);
     const userId = await t.run(async (ctx) => {
       const user = await ctx.db.query("users").first();
-      await ctx.db.patch(user!._id, { testSentAt: Date.now() });
+      await ctx.db.patch(user!._id, {
+        kindleEmail: "me@kindle.com",
+        testSentAt: Date.now(),
+        testSentTo: "me@kindle.com",
+      });
       return user!._id;
     });
     await as.mutation(api.account.confirmKindle, {});
@@ -292,6 +296,22 @@ describe("test send race", () => {
     await t.mutation(internal.account.markTestSent, { userId, at: 1, to: "old@kindle.com" });
     expect((await as.query(api.account.state, {}))?.testSentAt).toBeNull();
     await expect(as.mutation(api.account.confirmKindle, {})).rejects.toThrow(/test/);
+  });
+
+  test("confirmKindle is rejected when testSentTo does not match the current Kindle address", async () => {
+    // Regression: confirmKindle must check testSentTo === kindleEmail, not just that
+    // testSentAt is set. Without the check, an attacker who can set testSentAt directly
+    // (or trigger a state inconsistency) could confirm an untested address.
+    const { t, as } = await setup();
+    await t.run(async (ctx) => {
+      const user = await ctx.db.query("users").first();
+      await ctx.db.patch(user!._id, {
+        kindleEmail: "new@kindle.com",
+        testSentAt: Date.now(),
+        testSentTo: "old@kindle.com",  // mismatched: test was for a different address
+      });
+    });
+    await expect(as.mutation(api.account.confirmKindle, {})).rejects.toThrow();
   });
 });
 

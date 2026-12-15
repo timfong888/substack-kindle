@@ -16,6 +16,7 @@ export default defineSchema({
     kindleEmail: v.optional(v.string()),
     amazonStore: v.optional(v.string()),
     testSentAt: v.optional(v.number()),
+    testSentTo: v.optional(v.string()),
     // Set when the user taps "It arrived"; cleared when the Kindle address changes.
     kindleConfirmedAt: v.optional(v.number()),
     // "Send my first digest": the digest runner picks this up and clears it.

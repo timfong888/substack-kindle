@@ -100,7 +100,7 @@ export const setKindleEmail = mutation({
     await ctx.db.patch(user._id, {
       kindleEmail: email,
       amazonStore: store,
-      ...(changed ? { kindleConfirmedAt: undefined, testSentAt: undefined } : {}),
+      ...(changed ? { kindleConfirmedAt: undefined, testSentAt: undefined, testSentTo: undefined } : {}),
     });
   },
 });
@@ -110,7 +110,9 @@ export const confirmKindle = mutation({
   args: {},
   handler: async (ctx) => {
     const user = await requireUser(ctx);
-    if (!user.testSentAt) throw new Error("Send a test first");
+    if (!user.testSentAt || !user.testSentTo || user.testSentTo !== user.kindleEmail) {
+      throw new Error("Send a test to your current Kindle address first");
+    }
     await ctx.db.patch(user._id, { kindleConfirmedAt: Date.now() });
   },
 });
@@ -157,7 +159,7 @@ export const markTestSent = internalMutation({
   handler: async (ctx, { userId, at, to }) => {
     const user = await ctx.db.get(userId);
     if (user === null || user.kindleEmail !== to) return;
-    await ctx.db.patch(userId, { testSentAt: at });
+    await ctx.db.patch(userId, { testSentAt: at, testSentTo: to });
   },
 });
 

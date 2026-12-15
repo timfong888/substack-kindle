@@ -258,6 +258,13 @@ def _digest_one(
         fresh = sorted(by_key.values(), key=lambda p: p.published)
 
     if not fresh:
+        if pending:
+            # Pending posts have dropped out of the feed window (too old or the feed
+            # changed GUIDs). Leave the pending state intact so the next run retries
+            # rather than advancing the daily slot without recording the delivery.
+            raise FeedsUnavailable(
+                f"pending digest {pending['digestKey']}: post set no longer in feed window"
+            )
         issued = _ms(clock())  # signatures carry the time of the call itself
         convex.mutation(
             "digest:markNoDigest",
@@ -299,7 +306,9 @@ def _digest_one(
         filename=f"substack-digest-{now:%Y-%m-%d}.epub",
         max_message_bytes=max_message_bytes,
     )
-    for idx, (part_bytes, part_filename) in enumerate(zip(plan.parts, plan.filenames), 1):
+    for idx, (part_bytes, part_filename) in enumerate(
+        zip(plan.parts, plan.filenames, strict=False), 1
+    ):
         part_key = (
             f"{digest_key}-p{idx:03d}of{plan.total_parts:03d}"
             if plan.total_parts > 1
