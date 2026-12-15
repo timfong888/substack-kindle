@@ -1,9 +1,10 @@
 # substack-kindle
 
-Newsletter-to-Kindle service. Reads free Substacks from their canonical RSS feeds
-(no Gmail/OAuth on this path), converts them to EPUB deterministically, and delivers
-them to a Kindle via Postmark. (The Gmail read-only path is kept dormant for the
-deferred paid-Substack case.)
+## PRD
+The official PRD is here: https://docs.google.com/document/d/1F4qPDcvFxCcXtYPgc2ClKo57AFJbjyIQfp5dCQ6EhGE/edit?tab=t.0#heading=h.bfjlevvhxo1q
+
+Newsletter-to-Kindle service. Reads free Substacks from their canonical RSS feeds,
+converts them to EPUB deterministically, and delivers them to a Kindle via Resend.
 
 > **Status:** MVP scaffold. See the planning docs (PRD, system design, user stories)
 > in the owner's vault and the Linear project **Newsletter-to-Kindle** (team `SAT`).
@@ -15,7 +16,7 @@ A single window-parameterized pipeline runs for both scheduled and on-demand
 
 ```
 trigger → resolve [start,end] → collect posts from approved RSS feeds → dedup
-        → parse to Markdown → build one EPUB (TOC) → send via Postmark → notify → record
+        → parse to Markdown → build one EPUB (TOC) → send via Resend → notify → record
 ```
 
 - **Compute:** Claude Managed Agents (short, per-run sessions).

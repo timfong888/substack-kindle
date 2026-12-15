@@ -1,12 +1,12 @@
 """Live account-level end-to-end test (opt-in, real I/O).
 
 Unlike ``test_e2e_serverless.py`` — which exercises the pipeline with a mocked
-Postmark and synthetic HTML — this test drives the REAL ``cli.main`` with no
-injected seams: real Gmail OAuth read, real EPUB build, real Postmark send to
+Resend and synthetic HTML — this test drives the REAL ``cli.main`` with no
+injected seams: real RSS feed fetch, real EPUB build, real Resend send to
 the real Kindle address configured in ``.env``. It is the "does my actual
 account work end to end" check.
 
-Because it reads live Gmail and sends a real email, it is GATED: it only runs
+Because it fetches live feeds and sends a real email, it is GATED: it only runs
 when ``RUN_LIVE_E2E=1`` is set, so the default ``uv run pytest`` suite stays
 fully offline.
 
@@ -18,12 +18,11 @@ Optional window override (defaults to the last 7 days):
         uv run pytest tests/test_e2e_live_account.py -s
 
 Credentials come from the process environment, never the repo. A remote agent
-(CI, cloud runner) injects the secrets as env vars and points at materialized
-credential files:
+(CI, cloud runner) injects the secrets as env vars and points at a materialized
+feed registry:
 
-    POSTMARK_SERVER_TOKEN, WHITELIST_EMAIL, KINDLE_EMAIL  # injected secrets
-    GMAIL_BUNDLE_PATH        # dir with client_secret.json + credentials.json
-    APPROVED_SOURCES_PATH    # approved senders JSON
+    RESEND_API_KEY, WHITELIST_EMAIL, KINDLE_EMAIL  # injected secrets
+    FEEDS_PATH               # feed registry JSON ({"feeds": [...]})
 
 Locally, a gitignored ``.env`` overlays the environment for convenience. This
 file holds no secrets, so it is safe to commit and run anywhere the credentials
@@ -47,7 +46,7 @@ from substack_kindle.cli import main
 
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 _REAL_STATE_PATH = Path("~/.config/substack-kindle/state.json").expanduser()
-_REQUIRED_ENV = ("POSTMARK_SERVER_TOKEN", "WHITELIST_EMAIL", "KINDLE_EMAIL")
+_REQUIRED_ENV = ("RESEND_API_KEY", "WHITELIST_EMAIL", "KINDLE_EMAIL")
 
 
 def _load_dotenv(path: Path) -> dict[str, str]:
@@ -81,11 +80,11 @@ def _default_window() -> tuple[str, str]:
     os.environ.get("RUN_LIVE_E2E") != "1",
     reason=(
         "live account e2e is opt-in; set RUN_LIVE_E2E=1 to run "
-        "(reads Gmail, sends a real email)"
+        "(fetches live RSS feeds, sends a real email)"
     ),
 )
 def test_live_account_delivers_digest_to_kindle(tmp_path, capsys):
-    """Real Gmail → EPUB → Postmark send to the configured Kindle address."""
+    """Real RSS → EPUB → Resend send to the configured Kindle address."""
     env = _resolve_env()
     missing = [k for k in _REQUIRED_ENV if not env.get(k)]
     if missing:
