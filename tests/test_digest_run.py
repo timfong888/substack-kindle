@@ -13,12 +13,14 @@ from datetime import UTC, datetime
 import pytest
 
 from substack_kindle.digest_run import (
+    MAX_FEED_BYTES,
     AlreadySent,
     ConvexHttp,
     UnsafeUrlError,
     check_public_https_url,
     is_already_sent,
     run_digests,
+    safe_http_get,
     sign,
 )
 
@@ -315,8 +317,12 @@ def test_feed_failures_never_log_the_url_or_error_text(capsys):
         convex=convex, secret=SECRET, http_get=get, send=FakeSender(), now=NOW, clock=lambda: NOW
     )
     err = capsys.readouterr()
+    # The hostname IS logged (so operators can triage), but the query string (which
+    # may carry a private token) and the exception message (which echoes the full URL)
+    # must never appear.
+    assert "b.example.com" in err.err
     assert "private-value" not in err.err + err.out
-    assert "b.example.com" not in err.err + err.out
+    assert "?token" not in err.err + err.out
 
 
 def test_signatures_use_the_time_of_each_call_not_the_batch_start():
@@ -463,8 +469,8 @@ def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests(
 
     # Use _epub_to_send with a generous cap to get the actual bytes (cover included)
     _large_cap = 100 * 1024 * 1024
-    bytes_one, _ = _epub_to_send(posts[:1], _post_chunk_key("user1", posts[:1]), NOW, _large_cap)
-    bytes_two, _ = _epub_to_send(posts, _post_chunk_key("user1", posts), NOW, _large_cap)
+    bytes_one, _, _ = _epub_to_send(posts[:1], _post_chunk_key("user1", posts[:1]), NOW, _large_cap)
+    bytes_two, _, _ = _epub_to_send(posts, _post_chunk_key("user1", posts), NOW, _large_cap)
     cap_one = base64_encoded_size(len(bytes_one))
     cap_two = base64_encoded_size(len(bytes_two))
     assert cap_one < cap_two, "setup: two-post EPUB must be larger than single-post"
@@ -500,3 +506,76 @@ def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests(
         "https://a.example.com/p/post-one",
         "https://a.example.com/p/post-two",
     }
+
+
+# ---------------------------------------------------------------- byte cap (finding #5)
+
+
+_PUBLIC_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731  — stub for SSRF check in tests
+
+
+def test_safe_http_get_rejects_a_response_exceeding_the_byte_cap():
+    """A feed response larger than MAX_FEED_BYTES must raise UnsafeUrlError."""
+
+    class _FakeResp:
+        status_code = 200
+        headers = {}
+        content = b"x" * (MAX_FEED_BYTES + 1)
+
+        def raise_for_status(self):
+            pass
+
+    def oversized_get(url, *, timeout, follow_redirects):
+        return _FakeResp()
+
+    with pytest.raises(UnsafeUrlError, match="size cap"):
+        safe_http_get(
+            "https://feeds.example.com/rss",
+            get=oversized_get,
+            resolve=_PUBLIC_RESOLVE,
+        )
+
+
+def test_safe_http_get_accepts_a_response_exactly_at_the_byte_cap():
+    """A response exactly at the cap is allowed (boundary condition)."""
+
+    class _FakeResp:
+        status_code = 200
+        headers = {}
+        content = b"x" * MAX_FEED_BYTES
+
+        def raise_for_status(self):
+            pass
+
+    def at_cap_get(url, *, timeout, follow_redirects):
+        return _FakeResp()
+
+    result = safe_http_get(
+        "https://feeds.example.com/rss",
+        get=at_cap_get,
+        resolve=_PUBLIC_RESOLVE,
+    )
+    assert len(result) == MAX_FEED_BYTES
+
+
+# ---------------------------------------------------------------- content type (finding #7)
+
+
+def test_send_receives_content_type_from_plan_send():
+    """The content_type from plan_send must flow through to the send call.
+
+    When the EPUB is small it stays as an EPUB, so content_type should be
+    ``application/epub+zip``.  The key check is that the kwarg is present —
+    the caller must not hard-code it.
+    """
+    from substack_kindle.size_budget import EPUB_CONTENT_TYPE
+
+    convex = FakeConvex([_target()])
+    send = FakeSender()
+
+    _run(convex, send)
+
+    assert send.calls, "expected at least one send call"
+    call = send.calls[0]
+    assert "content_type" in call, "send must receive a content_type kwarg"
+    assert call["content_type"] == EPUB_CONTENT_TYPE

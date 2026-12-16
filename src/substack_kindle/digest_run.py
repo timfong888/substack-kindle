@@ -41,6 +41,8 @@ from .whitelist_check import ensure_distinct_local_parts
 LOOKBACK_DAYS = 7
 MAX_POSTS = 25
 MAX_REDIRECTS = 3
+MAX_FEED_BYTES = 5 * 1024 * 1024  # 5 MiB; real RSS feeds are well under 1 MiB
+_FEED_TIMEOUT = 20.0  # per-hop request timeout in seconds
 REQUIRED_ENV = ("CONVEX_URL", "PIPELINE_SHARED_SECRET", "RESEND_API_KEY")
 
 
@@ -127,20 +129,34 @@ def check_public_https_url(url: str, *, resolve: Callable[[str], list[str]] | No
             raise UnsafeUrlError(f"non-public address for {url!r}")
 
 
-def safe_http_get(url: str, *, get: Callable[..., Any] | None = None) -> bytes:
-    """GET a feed, following at most ``MAX_REDIRECTS`` redirects, re-checking each hop."""
+def safe_http_get(
+    url: str,
+    *,
+    get: Callable[..., Any] | None = None,
+    resolve: Callable[[str], list[str]] | None = None,
+) -> bytes:
+    """GET a feed, following at most ``MAX_REDIRECTS`` redirects, re-checking each hop.
+
+    Each hop is bounded by ``_FEED_TIMEOUT`` seconds (connect + read). Responses
+    larger than ``MAX_FEED_BYTES`` are rejected to cap memory and prevent feeds
+    with oversized payloads from stalling the runner.
+    ``resolve`` is passed to ``check_public_https_url``; inject a stub in tests.
+    """
     if get is None:
         import httpx
 
         get = httpx.get
     for _ in range(MAX_REDIRECTS + 1):
-        check_public_https_url(url)
-        resp = get(url, timeout=20.0, follow_redirects=False)
+        check_public_https_url(url, resolve=resolve)
+        resp = get(url, timeout=_FEED_TIMEOUT, follow_redirects=False)
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
             url = urljoin(url, resp.headers["location"])
             continue
         resp.raise_for_status()
-        return resp.content
+        content = resp.content
+        if len(content) > MAX_FEED_BYTES:
+            raise UnsafeUrlError("feed response exceeds size cap")
+        return content
     raise UnsafeUrlError(f"too many redirects: {url!r}")
 
 
@@ -195,9 +211,10 @@ def _epub_to_send(
     digest_key: str,
     now: datetime,
     max_message_bytes: int,
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, str]:
     """Build an EPUB for posts and apply ZIP compression if it helps.
 
+    Returns ``(send_bytes, filename, content_type)``.
     Raises DigestTooLarge if the EPUB still exceeds max_message_bytes after compression.
     """
     title = f"Substack Digest · {now:%a %d %b %Y}"
@@ -218,7 +235,7 @@ def _epub_to_send(
         raise DigestTooLarge(
             f"EPUB {len(epub_bytes):,} bytes exceeds the message cap after compression"
         )
-    return plan.parts[0], plan.filenames[0]
+    return plan.parts[0], plan.filenames[0], plan.content_type
 
 
 def _build_post_chunks(
@@ -226,18 +243,20 @@ def _build_post_chunks(
     user_id: str,
     now: datetime,
     max_message_bytes: int,
-) -> list[tuple[str, list[Any], bytes, str]]:
+) -> list[tuple[str, list[Any], bytes, str, str]]:
     """Split posts into the fewest chunks where each EPUB fits within max_message_bytes.
 
-    Returns list of (digest_key, posts, send_bytes, filename).
+    Each element is (digest_key, posts, send_bytes, filename, content_type).
     Raises DigestTooLarge if a single post's EPUB can't fit within the cap.
     """
     if not posts:
         return []
     digest_key = _post_chunk_key(user_id, posts)
     try:
-        send_bytes, filename = _epub_to_send(posts, digest_key, now, max_message_bytes)
-        return [(digest_key, posts, send_bytes, filename)]
+        send_bytes, filename, content_type = _epub_to_send(
+            posts, digest_key, now, max_message_bytes
+        )
+        return [(digest_key, posts, send_bytes, filename, content_type)]
     except DigestTooLarge:
         if len(posts) == 1:
             raise
@@ -264,14 +283,16 @@ def _cover(posts: list[Any], now: datetime, publications: int) -> bytes | None:
 
 
 def _readable_feeds(urls: list[str], http_get: Callable[[str], bytes | str]) -> dict[str, Any]:
-    """Fetch and parse-check each feed; failures are counted, never logged with
-    their URL or error text (user-supplied URLs must not reach public logs)."""
+    """Fetch and parse-check each feed; log only the hostname on failure — never
+    the full URL (which may carry private tokens) or the exception text."""
     good: dict[str, Any] = {}
     for url in urls:
         try:
             body = http_get(url)
             parse_feed(body)
-        except Exception:
+        except Exception as exc:
+            host = urlsplit(url).hostname or "?"
+            print(f"digest: feed {host!r} skipped: {type(exc).__name__}", file=sys.stderr)
             continue
         good[url] = body
     return good
@@ -367,13 +388,16 @@ def _digest_one(
     if pending:
         # Replay exactly the pending chunk — do NOT call beginDigest again.
         digest_key = pending["digestKey"]
-        send_bytes, filename = _epub_to_send(fresh, digest_key, now, max_message_bytes)
+        send_bytes, filename, content_type = _epub_to_send(
+            fresh, digest_key, now, max_message_bytes
+        )
         try:
             send(
                 epub_bytes=send_bytes,
                 to=target["kindleEmail"],
                 from_=target["sender"],
                 filename=filename,
+                content_type=content_type,
                 idempotency_key=digest_key,
             )
         except AlreadySent:
@@ -384,7 +408,7 @@ def _digest_one(
     # Build valid-EPUB chunks split at post boundaries (never byte-fragment splits).
     # Raises DigestTooLarge only if a single post won't fit after compression.
     chunks = _build_post_chunks(fresh, user_id, now, max_message_bytes)
-    for digest_key, chunk_posts, send_bytes, filename in chunks:
+    for digest_key, chunk_posts, send_bytes, filename, content_type in chunks:
         issued = _ms(clock())
         convex.mutation(
             "digest:beginDigest",
@@ -402,6 +426,7 @@ def _digest_one(
                 to=target["kindleEmail"],
                 from_=target["sender"],
                 filename=filename,
+                content_type=content_type,
                 idempotency_key=digest_key,
             )
         except AlreadySent:
