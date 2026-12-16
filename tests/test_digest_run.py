@@ -15,7 +15,6 @@ import pytest
 from substack_kindle.digest_run import (
     AlreadySent,
     ConvexHttp,
-    DigestTooLarge,
     UnsafeUrlError,
     check_public_https_url,
     is_already_sent,
