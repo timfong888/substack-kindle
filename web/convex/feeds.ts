@@ -18,7 +18,9 @@ function publicHttpUrl(raw: string): URL | null {
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   // The digest runner fetches https only; publishers all serve it, so upgrade.
   if (url.protocol === "http:") url.protocol = "https:";
-  if (!url.hostname.includes(".") || PRIVATE_HOST.test(url.hostname)) return null;
+  // Strip trailing dot: DNS treats "localhost." as "localhost", bypassing the check below.
+  const hostname = url.hostname.replace(/\.$/, "");
+  if (!hostname.includes(".") || PRIVATE_HOST.test(hostname)) return null;
   return url;
 }
 

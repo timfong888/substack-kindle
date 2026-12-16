@@ -44,6 +44,11 @@ describe("candidateFeedUrls", () => {
     expect(candidateFeedUrls("http://10.0.0.5/feed")).toEqual([]);
     expect(candidateFeedUrls("http://169.254.169.254/latest")).toEqual([]);
   });
+
+  test("trailing-dot hostname is refused (localhost. bypasses naive dot-check)", () => {
+    expect(candidateFeedUrls("https://localhost./feed")).toEqual([]);
+    expect(candidateFeedUrls("https://127.0.0.1./feed")).toEqual([]);
+  });
 });
 
 describe("looksLikeFeed", () => {

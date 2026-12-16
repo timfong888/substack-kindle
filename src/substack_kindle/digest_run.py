@@ -71,6 +71,10 @@ class FeedsUnavailable(Exception):
     """None of a user's feeds could be read this run; retry next run."""
 
 
+class DigestTooLarge(Exception):
+    """The EPUB exceeds the message cap; byte-fragment splits are not Kindle-readable."""
+
+
 class Convex(Protocol):
     def query(self, path: str, args: dict[str, Any]) -> Any: ...
     def mutation(self, path: str, args: dict[str, Any]) -> Any: ...
@@ -306,6 +310,13 @@ def _digest_one(
         filename=f"substack-digest-{now:%Y-%m-%d}.epub",
         max_message_bytes=max_message_bytes,
     )
+    if plan.total_parts > 1:
+        # Byte-fragment splits are not independently readable EPUBs; Kindle cannot
+        # reassemble them. Fail without recording delivery so the next run retries.
+        raise DigestTooLarge(
+            f"EPUB {len(epub_bytes):,} bytes exceeds cap after compression; "
+            "byte-fragment multipart is not Kindle-readable"
+        )
     for idx, (part_bytes, part_filename) in enumerate(
         zip(plan.parts, plan.filenames, strict=False), 1
     ):
