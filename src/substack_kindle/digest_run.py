@@ -72,7 +72,7 @@ class FeedsUnavailable(Exception):
 
 
 class DigestTooLarge(Exception):
-    """The EPUB exceeds the message cap; byte-fragment splits are not Kindle-readable."""
+    """A single post's EPUB exceeds the message cap even after compression."""
 
 
 class Convex(Protocol):
@@ -185,6 +185,68 @@ def _ms(dt: datetime) -> int:
 WORDS_PER_MINUTE = 230
 
 
+def _post_chunk_key(user_id: str, posts: list[Any]) -> str:
+    keys = "\n".join(p.guid for p in posts)
+    return f"digest-{user_id}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
+
+
+def _epub_to_send(
+    posts: list[Any],
+    digest_key: str,
+    now: datetime,
+    max_message_bytes: int,
+) -> tuple[bytes, str]:
+    """Build an EPUB for posts and apply ZIP compression if it helps.
+
+    Raises DigestTooLarge if the EPUB still exceeds max_message_bytes after compression.
+    """
+    title = f"Substack Digest · {now:%a %d %b %Y}"
+    publications = len({p.sender for p in posts})
+    epub_bytes = build_job_epub(
+        [p.to_section() for p in posts],
+        book_title=title,
+        identifier=f"urn:digest:{digest_key}",
+        subtitle=f"{len(posts)} posts from {publications} publications",
+        cover_image=_cover(posts, now, publications),
+    )
+    plan = plan_send(
+        epub_bytes,
+        filename=f"substack-digest-{now:%Y-%m-%d}.epub",
+        max_message_bytes=max_message_bytes,
+    )
+    if plan.total_parts > 1:
+        raise DigestTooLarge(
+            f"EPUB {len(epub_bytes):,} bytes exceeds the message cap after compression"
+        )
+    return plan.parts[0], plan.filenames[0]
+
+
+def _build_post_chunks(
+    posts: list[Any],
+    user_id: str,
+    now: datetime,
+    max_message_bytes: int,
+) -> list[tuple[str, list[Any], bytes, str]]:
+    """Split posts into the fewest chunks where each EPUB fits within max_message_bytes.
+
+    Returns list of (digest_key, posts, send_bytes, filename).
+    Raises DigestTooLarge if a single post's EPUB can't fit within the cap.
+    """
+    if not posts:
+        return []
+    digest_key = _post_chunk_key(user_id, posts)
+    try:
+        send_bytes, filename = _epub_to_send(posts, digest_key, now, max_message_bytes)
+        return [(digest_key, posts, send_bytes, filename)]
+    except DigestTooLarge:
+        if len(posts) == 1:
+            raise
+        mid = len(posts) // 2
+        left = _build_post_chunks(posts[:mid], user_id, now, max_message_bytes)
+        right = _build_post_chunks(posts[mid:], user_id, now, max_message_bytes)
+        return left + right
+
+
 def _cover(posts: list[Any], now: datetime, publications: int) -> bytes | None:
     """Text cover (#78); newest post leads. A cover failure never blocks a digest."""
     try:
@@ -280,81 +342,71 @@ def _digest_one(
         )
         return "empty"
 
+    def _record(digest_key: str, chunk_posts: list[Any]) -> None:
+        issued = _ms(clock())
+        convex.mutation(
+            "digest:recordDigest",
+            {
+                "userId": user_id,
+                "digestKey": digest_key,
+                "posts": [
+                    {
+                        "key": p.guid,
+                        **({"url": p.guid} if p.guid.startswith("https://") else {}),
+                        "title": p.title,
+                        "publication": p.sender,
+                        "hash": hashlib.sha256(p.markdown.encode()).hexdigest(),
+                    }
+                    for p in chunk_posts
+                ],
+                "issuedAt": float(issued),
+                "signature": sign(secret, f"record-digest:{user_id}:{digest_key}:{issued}"),
+            },
+        )
+
     if pending:
+        # Replay exactly the pending chunk — do NOT call beginDigest again.
         digest_key = pending["digestKey"]
-    else:
-        keys = "\n".join(p.guid for p in fresh)
-        digest_key = f"digest-{user_id}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
+        send_bytes, filename = _epub_to_send(fresh, digest_key, now, max_message_bytes)
+        try:
+            send(
+                epub_bytes=send_bytes,
+                to=target["kindleEmail"],
+                from_=target["sender"],
+                filename=filename,
+                idempotency_key=digest_key,
+            )
+        except AlreadySent:
+            pass
+        _record(digest_key, fresh)
+        return "sent"
+
+    # Build valid-EPUB chunks split at post boundaries (never byte-fragment splits).
+    # Raises DigestTooLarge only if a single post won't fit after compression.
+    chunks = _build_post_chunks(fresh, user_id, now, max_message_bytes)
+    for digest_key, chunk_posts, send_bytes, filename in chunks:
         issued = _ms(clock())
         convex.mutation(
             "digest:beginDigest",
             {
                 "userId": user_id,
                 "digestKey": digest_key,
-                "postKeys": [p.guid for p in fresh],
+                "postKeys": [p.guid for p in chunk_posts],
                 "issuedAt": float(issued),
                 "signature": sign(secret, f"begin-digest:{user_id}:{digest_key}:{issued}"),
             },
         )
-    title = f"Substack Digest · {now:%a %d %b %Y}"
-    publications = len({p.sender for p in fresh})
-    epub_bytes = build_job_epub(
-        [p.to_section() for p in fresh],
-        book_title=title,
-        identifier=f"urn:digest:{digest_key}",
-        subtitle=f"{len(fresh)} posts from {publications} publications",
-        cover_image=_cover(fresh, now, publications),
-    )
-    plan = plan_send(
-        epub_bytes,
-        filename=f"substack-digest-{now:%Y-%m-%d}.epub",
-        max_message_bytes=max_message_bytes,
-    )
-    if plan.total_parts > 1:
-        # Byte-fragment splits are not independently readable EPUBs; Kindle cannot
-        # reassemble them. Fail without recording delivery so the next run retries.
-        raise DigestTooLarge(
-            f"EPUB {len(epub_bytes):,} bytes exceeds cap after compression; "
-            "byte-fragment multipart is not Kindle-readable"
-        )
-    for idx, (part_bytes, part_filename) in enumerate(
-        zip(plan.parts, plan.filenames, strict=False), 1
-    ):
-        part_key = (
-            f"{digest_key}-p{idx:03d}of{plan.total_parts:03d}"
-            if plan.total_parts > 1
-            else digest_key
-        )
         try:
             send(
-                epub_bytes=part_bytes,
+                epub_bytes=send_bytes,
                 to=target["kindleEmail"],
                 from_=target["sender"],
-                filename=part_filename,
-                idempotency_key=part_key,
+                filename=filename,
+                idempotency_key=digest_key,
             )
         except AlreadySent:
-            pass  # an earlier run sent this part; record it now
-    issued = _ms(clock())
-    convex.mutation(
-        "digest:recordDigest",
-        {
-            "userId": user_id,
-            "digestKey": digest_key,
-            "posts": [
-                {
-                    "key": p.guid,
-                    **({"url": p.guid} if p.guid.startswith("https://") else {}),
-                    "title": p.title,
-                    "publication": p.sender,
-                    "hash": hashlib.sha256(p.markdown.encode()).hexdigest(),
-                }
-                for p in fresh
-            ],
-            "issuedAt": float(issued),
-            "signature": sign(secret, f"record-digest:{user_id}:{digest_key}:{issued}"),
-        },
-    )
+            pass
+        _record(digest_key, chunk_posts)
     return "sent"
 
 

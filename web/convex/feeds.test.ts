@@ -45,6 +45,22 @@ describe("candidateFeedUrls", () => {
     expect(candidateFeedUrls("http://169.254.169.254/latest")).toEqual([]);
   });
 
+  test("all RFC-1918 private ranges and IPv6 loopback are refused", () => {
+    // 10/8
+    expect(candidateFeedUrls("https://10.0.0.1/feed")).toEqual([]);
+    expect(candidateFeedUrls("https://10.255.255.255/feed")).toEqual([]);
+    // 172.16/12
+    expect(candidateFeedUrls("https://172.16.0.1/feed")).toEqual([]);
+    expect(candidateFeedUrls("https://172.31.0.1/feed")).toEqual([]);
+    // 192.168/16
+    expect(candidateFeedUrls("https://192.168.0.1/feed")).toEqual([]);
+    expect(candidateFeedUrls("https://192.168.255.255/feed")).toEqual([]);
+    // 169.254/16 link-local
+    expect(candidateFeedUrls("https://169.254.1.1/feed")).toEqual([]);
+    // IPv6 loopback
+    expect(candidateFeedUrls("https://[::1]/feed")).toEqual([]);
+  });
+
   test("trailing-dot hostname is refused (localhost. bypasses naive dot-check)", () => {
     expect(candidateFeedUrls("https://localhost./feed")).toEqual([]);
     expect(candidateFeedUrls("https://127.0.0.1./feed")).toEqual([]);

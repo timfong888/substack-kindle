@@ -397,10 +397,8 @@ def test_a_pending_digest_is_finished_before_new_posts_are_considered():
 
 
 def test_epub_above_size_cap_fails_without_recording_delivery():
-    """An EPUB that exceeds max_message_bytes after compression must not be sent
-    as byte fragments (Kindle cannot reassemble them) and must not record delivery.
-    Without this guard, posts would be permanently marked as delivered even though
-    the Kindle received unusable .001of003 byte ranges.
+    """A single-post EPUB that still doesn't fit after compression must not be sent
+    and must not record delivery — the post is retried on the next run.
     """
     convex = FakeConvex([_target()])
     send = FakeSender()
@@ -416,8 +414,89 @@ def test_epub_above_size_cap_fails_without_recording_delivery():
     )
     assert summary.failed == 1
     assert summary.sent == 0
-    # No byte fragments must have been sent to Kindle.
     assert len(send.calls) == 0
-    # recordDigest must not have been called (delivery not recorded).
     recorded = [m for m in convex.mutations if m[0] == "digest:recordDigest"]
     assert len(recorded) == 0
+
+
+FEED_TWO_FRESH = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Example A</title>
+    <item>
+      <title>Post One</title>
+      <link>https://a.example.com/p/post-one</link>
+      <guid>https://a.example.com/p/post-one</guid>
+      <pubDate>Mon, 16 Nov 2026 12:00:00 GMT</pubDate>
+      <content:encoded><![CDATA[<p>Body one.</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Post Two</title>
+      <link>https://a.example.com/p/post-two</link>
+      <guid>https://a.example.com/p/post-two</guid>
+      <pubDate>Sun, 15 Nov 2026 12:00:00 GMT</pubDate>
+      <content:encoded><![CDATA[<p>Body two.</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"""
+
+
+def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests():
+    """When multiple posts together exceed the message cap but each half fits, the
+    runner sends them as two independent valid EPUBs (not byte fragments), each with
+    its own beginDigest / send / recordDigest cycle, and marks only successfully-sent
+    posts as delivered.
+    """
+    from datetime import timedelta
+
+    from substack_kindle.digest_run import _epub_to_send, _post_chunk_key
+    from substack_kindle.rss_fetch import fetch_posts
+    from substack_kindle.size_budget import base64_encoded_size
+
+    posts = fetch_posts(
+        lambda url: FEED_TWO_FRESH,
+        feed_urls=["https://a.example.com/feed"],
+        window_start=NOW - timedelta(days=7),
+        window_end=NOW,
+    )
+    assert len(posts) == 2, "setup: need exactly two fresh posts"
+
+    # Use _epub_to_send with a generous cap to get the actual bytes (cover included)
+    _large_cap = 100 * 1024 * 1024
+    bytes_one, _ = _epub_to_send(posts[:1], _post_chunk_key("user1", posts[:1]), NOW, _large_cap)
+    bytes_two, _ = _epub_to_send(posts, _post_chunk_key("user1", posts), NOW, _large_cap)
+    cap_one = base64_encoded_size(len(bytes_one))
+    cap_two = base64_encoded_size(len(bytes_two))
+    assert cap_one < cap_two, "setup: two-post EPUB must be larger than single-post"
+
+    # Cap that fits one post but not both
+    cap = (cap_one + cap_two) // 2
+
+    convex = FakeConvex([_target(feedUrls=["https://a.example.com/feed"], deliveredKeys=[])])
+    send = FakeSender()
+    summary = run_digests(
+        convex=convex,
+        secret=SECRET,
+        http_get=lambda url: FEED_TWO_FRESH,
+        send=send,
+        now=NOW,
+        clock=lambda: NOW,
+        max_message_bytes=cap,
+    )
+
+    assert summary.sent == 1 and summary.failed == 0
+    # Two valid EPUBs sent — not byte-fragment filenames
+    assert len(send.calls) == 2
+    for call in send.calls:
+        assert call["epub_bytes"][:2] == b"PK"  # valid EPUB/ZIP
+        assert "001of" not in call.get("filename", "")
+    # Independent begin+record per chunk
+    begins = [m for m in convex.mutations if m[0] == "digest:beginDigest"]
+    records = [m for m in convex.mutations if m[0] == "digest:recordDigest"]
+    assert len(begins) == 2 and len(records) == 2
+    # Every post recorded exactly once across both chunks
+    recorded_keys = {p["key"] for r in records for p in r[1]["posts"]}
+    assert recorded_keys == {
+        "https://a.example.com/p/post-one",
+        "https://a.example.com/p/post-two",
+    }

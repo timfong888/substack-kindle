@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
-import { MAX_SUBSCRIPTIONS } from "./subscriptions";
+import { MAX_BULK_INPUTS, MAX_SUBSCRIPTIONS } from "./subscriptions";
 import schema from "./schema";
 import { modules } from "./test.setup";
 
@@ -71,14 +71,14 @@ describe("bulkAdd", () => {
       inputs: [
         "pub-a",        // Substack handle → pub-a.substack.com/feed (new)
         "pub-b",        // new
-        "pub-a",        // duplicate within batch → skipped as exists
-        "existing",     // already in DB
+        "pub-a",        // identical raw input → removed by raw dedup before resolving
+        "existing",     // already in DB → exists
         "not-found-xyz",// no feed → failed
       ],
     });
 
     expect(result.added).toBe(2);
-    expect(result.exists).toBe(2);   // pub-a duplicate + existing
+    expect(result.exists).toBe(1);   // only the pre-existing subscription (raw dup removed early)
     expect(result.failed).toBe(1);   // not-found-xyz
     expect(result.full).toBe(false);
 
@@ -135,5 +135,38 @@ describe("bulkAdd", () => {
       inputs: ["", "   ", "\t"],
     });
     expect(result).toEqual({ added: 0, exists: 0, failed: 0, full: false });
+  });
+
+  test("rejects arrays exceeding MAX_BULK_INPUTS with a clear error", async () => {
+    const { as } = await setup();
+    const oversized = Array.from({ length: MAX_BULK_INPUTS + 1 }, (_, i) => `pub${i}`);
+    await expect(as.action(api.subscriptions.bulkAdd, { inputs: oversized })).rejects.toThrow(
+      new RegExp(`${MAX_BULK_INPUTS + 1}.*${MAX_BULK_INPUTS}|${MAX_BULK_INPUTS}.*limit`, "i"),
+    );
+  });
+
+  test("deduplicates identical raw inputs before resolving", async () => {
+    const { as } = await setup();
+    let resolveCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        resolveCalls++;
+        const m = /https:\/\/pub-a\.substack\.com\/feed/.exec(url);
+        if (m) return Promise.resolve(rssResponse("pub-a", url));
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }),
+    );
+
+    // Three inputs that are identical after trimming — should resolve only once
+    const result = await as.action(api.subscriptions.bulkAdd, {
+      inputs: ["pub-a", "pub-a", "pub-a "],
+    });
+
+    expect(result.added).toBe(1);
+    // Without dedup, all three would be attempted: the second and third would be
+    // caught by seenFeedUrls and counted as exists. With raw dedup, they never run.
+    expect(result.exists).toBe(0);
+    expect(resolveCalls).toBe(1);
   });
 });

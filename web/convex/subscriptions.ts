@@ -14,6 +14,7 @@ import {
 } from "./feeds";
 
 export const MAX_SUBSCRIPTIONS = 300;
+export const MAX_BULK_INPUTS = 300;
 const FETCH_TIMEOUT_MS = 8_000;
 const MAX_BODY_CHARS = 2_000_000;
 const SEARCH_LIMIT = 8;
@@ -185,6 +186,11 @@ export type BulkAddResult = {
 export const bulkAdd = action({
   args: { inputs: v.array(v.string()) },
   handler: async (ctx, { inputs }): Promise<BulkAddResult> => {
+    if (inputs.length > MAX_BULK_INPUTS) {
+      throw new Error(
+        `Too many inputs: ${inputs.length} exceeds the ${MAX_BULK_INPUTS}-item limit`,
+      );
+    }
     const identity = await ctx.auth.getUserIdentity();
     if (identity === null) throw new Error("Not signed in");
     const account = await ctx.runQuery(internal.subscriptions.userIdForClerk, {
@@ -195,12 +201,12 @@ export const bulkAdd = action({
     const { userId } = account;
 
     const result: BulkAddResult = { added: 0, exists: 0, failed: 0, full: false };
-    // Deduplicate resolved feed URLs within this batch so we don't insert twice.
+    // Deduplicate raw inputs before resolving to avoid redundant network calls.
+    const uniqueInputs = [...new Set(inputs.map((s) => s.trim()).filter(Boolean))];
+    // Also deduplicate resolved feed URLs within this batch so we don't insert twice.
     const seenFeedUrls = new Set<string>();
 
-    for (const raw of inputs) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
+    for (const trimmed of uniqueInputs) {
       let feed: { feedUrl: string; title: string } | null = null;
       try {
         feed = await resolveFeed(trimmed);
