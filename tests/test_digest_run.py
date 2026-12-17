@@ -8,6 +8,7 @@ Every collaborator is injected; fixtures use example.com feeds.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -514,45 +515,77 @@ def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests(
 _PUBLIC_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731  — stub for SSRF check in tests
 
 
-def test_safe_http_get_rejects_a_response_exceeding_the_byte_cap():
-    """A feed response larger than MAX_FEED_BYTES must raise UnsafeUrlError."""
+def _stream_resp(body: bytes):
+    """Return a context-manager callable that yields a fake streaming response."""
 
-    class _FakeResp:
-        status_code = 200
-        headers = {}
-        content = b"x" * (MAX_FEED_BYTES + 1)
+    @contextmanager
+    def _open_stream(url, *, timeout, follow_redirects):
+        class _Resp:
+            status_code = 200
+            headers = {}
 
-        def raise_for_status(self):
-            pass
+            def raise_for_status(self):
+                pass
 
-    def oversized_get(url, *, timeout, follow_redirects):
-        return _FakeResp()
+            def iter_bytes(self):
+                yield body
+
+        yield _Resp()
+
+    return _open_stream
+
+
+def test_safe_http_get_aborts_feed_mid_stream_not_after_full_buffer():
+    """The cap is enforced incrementally: once MAX_FEED_BYTES cumulative bytes are
+    received, the iterator is abandoned immediately — not after the full response
+    is buffered.  A third chunk of 1 MiB must never be consumed."""
+    third_chunk_requested = False
+
+    @contextmanager
+    def _oversized_chunked_stream(url, *, timeout, follow_redirects):
+        nonlocal third_chunk_requested
+
+        class _Resp:
+            status_code = 200
+            headers = {}
+
+            def raise_for_status(self):
+                pass
+
+            def iter_bytes(self):
+                yield b"x" * MAX_FEED_BYTES  # chunk 1 — at the cap
+                yield b"x"  # chunk 2 — one byte over; must trigger abort here
+                nonlocal third_chunk_requested
+                third_chunk_requested = True  # pragma: no cover — must not reach
+                yield b"x" * 1_000_000  # chunk 3 — must never be downloaded
+
+        yield _Resp()
 
     with pytest.raises(UnsafeUrlError, match="size cap"):
         safe_http_get(
             "https://feeds.example.com/rss",
-            get=oversized_get,
+            open_stream=_oversized_chunked_stream,
+            resolve=_PUBLIC_RESOLVE,
+        )
+
+    assert not third_chunk_requested, "streaming must abort before the third chunk"
+
+
+def test_safe_http_get_rejects_a_response_exceeding_the_byte_cap():
+    """A feed response larger than MAX_FEED_BYTES must raise UnsafeUrlError."""
+    with pytest.raises(UnsafeUrlError, match="size cap"):
+        safe_http_get(
+            "https://feeds.example.com/rss",
+            open_stream=_stream_resp(b"x" * (MAX_FEED_BYTES + 1)),
             resolve=_PUBLIC_RESOLVE,
         )
 
 
 def test_safe_http_get_accepts_a_response_exactly_at_the_byte_cap():
     """A response exactly at the cap is allowed (boundary condition)."""
-
-    class _FakeResp:
-        status_code = 200
-        headers = {}
-        content = b"x" * MAX_FEED_BYTES
-
-        def raise_for_status(self):
-            pass
-
-    def at_cap_get(url, *, timeout, follow_redirects):
-        return _FakeResp()
-
     result = safe_http_get(
         "https://feeds.example.com/rss",
-        get=at_cap_get,
+        open_stream=_stream_resp(b"x" * MAX_FEED_BYTES),
         resolve=_PUBLIC_RESOLVE,
     )
     assert len(result) == MAX_FEED_BYTES

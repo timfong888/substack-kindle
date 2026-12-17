@@ -132,31 +132,39 @@ def check_public_https_url(url: str, *, resolve: Callable[[str], list[str]] | No
 def safe_http_get(
     url: str,
     *,
-    get: Callable[..., Any] | None = None,
+    open_stream: Callable[..., Any] | None = None,
     resolve: Callable[[str], list[str]] | None = None,
 ) -> bytes:
-    """GET a feed, following at most ``MAX_REDIRECTS`` redirects, re-checking each hop.
+    """GET a feed, streaming the body to enforce MAX_FEED_BYTES without buffering.
 
-    Each hop is bounded by ``_FEED_TIMEOUT`` seconds (connect + read). Responses
-    larger than ``MAX_FEED_BYTES`` are rejected to cap memory and prevent feeds
-    with oversized payloads from stalling the runner.
-    ``resolve`` is passed to ``check_public_https_url``; inject a stub in tests.
+    Follows at most ``MAX_REDIRECTS`` hops, re-checking each URL with SSRF rules.
+    Each hop is bounded by ``_FEED_TIMEOUT``. The cap is enforced incrementally:
+    reading stops and raises ``UnsafeUrlError`` as soon as the cumulative body
+    exceeds ``MAX_FEED_BYTES``, so an oversized payload is aborted mid-stream
+    rather than after the full download.
+    ``open_stream`` must behave like ``functools.partial(httpx.stream, "GET")`` —
+    a callable that returns a context manager yielding a streaming response with
+    ``status_code``, ``headers``, ``raise_for_status()``, and ``iter_bytes()``.
     """
-    if get is None:
+    if open_stream is None:
+        import functools
+
         import httpx
 
-        get = httpx.get
+        open_stream = functools.partial(httpx.stream, "GET")
     for _ in range(MAX_REDIRECTS + 1):
         check_public_https_url(url, resolve=resolve)
-        resp = get(url, timeout=_FEED_TIMEOUT, follow_redirects=False)
-        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-            url = urljoin(url, resp.headers["location"])
-            continue
-        resp.raise_for_status()
-        content = resp.content
-        if len(content) > MAX_FEED_BYTES:
-            raise UnsafeUrlError("feed response exceeds size cap")
-        return content
+        with open_stream(url, timeout=_FEED_TIMEOUT, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                url = urljoin(url, resp.headers["location"])
+                continue
+            resp.raise_for_status()
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                buf += chunk
+                if len(buf) > MAX_FEED_BYTES:
+                    raise UnsafeUrlError("feed response exceeds size cap")
+            return bytes(buf)
     raise UnsafeUrlError(f"too many redirects: {url!r}")
 
 
