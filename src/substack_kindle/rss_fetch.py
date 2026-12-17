@@ -127,9 +127,10 @@ def fetch_posts(
         try:
             items = parse_feed(http_get(url))
         except Exception as exc:
+            # Do not print the URL or exception text: feed URLs are user-supplied
+            # and may contain tokens; exception text may echo them back.
             print(
-                f"substack_kindle.rss_fetch: skipping feed {url!r} "
-                f"after fetch/parse error: {exc}",
+                f"substack_kindle.rss_fetch: skipping 1 feed: {type(exc).__name__}",
                 file=sys.stderr,
             )
             continue

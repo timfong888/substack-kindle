@@ -2,6 +2,8 @@
 
 Newsletter → EPUB → Kindle digest service. MVP (decided 2026-11-17, RSS only): the user signs up, adds the publications they read, and approves their own sender `kindle+<token>@mail.fong888.com` on Amazon; a daily runner reads the public RSS feeds (free posts in full, paid posts as previews) and sends one EPUB via Resend to the user's Kindle. Resend is send-only. We never read the customer's own mailbox. Spec: `docs/specs/substack-kindle-mvp-spec.md`. The Workspace intake mailbox (`docs/design/intake-mailbox.md`, SAT-1104 / SAT-1105) is no longer the MVP path; keeping it for full paid posts is an open decision.
 
+**Product requirements (PRD, source of truth):** [Substack to Kindle Service](https://docs.google.com/document/d/1F4qPDcvFxCcXtYPgc2ClKo57AFJbjyIQfp5dCQ6EhGE/edit?tab=t.0) — check feature and security work against it, especially its Security section. (Private doc: read it through an owner-granted Google Drive connector; a plain web fetch hits a sign-in page.) Where `docs/` disagrees with the PRD, raise it with the owner.
+
 **Requirements and design docs:** [`docs/`](docs/README.md) — read `docs/requirements.md` before feature work.
 
 ## Stack
