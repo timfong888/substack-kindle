@@ -285,10 +285,11 @@ function SubscriptionsStep() {
       if (r.added > 0) parts.push(`${r.added} added`);
       if (r.exists > 0) parts.push(`${r.exists} already on your list`);
       if (r.failed > 0) parts.push(`${r.failed} not found`);
-      if (r.full) parts.push("list is full — remaining items skipped");
+      if (r.unchecked.length > 0) parts.push(`${r.unchecked.length} not checked`);
+      if (r.full) parts.push("list is full");
       setMessage(parts.join(", ") + ".");
-      setBulkText("");
-      setShowBulk(false);
+      setBulkText(r.unchecked.join("\n"));
+      setShowBulk(r.unchecked.length > 0);
     } catch (err) {
       setMessage(errorText(err));
     } finally {
@@ -368,6 +369,7 @@ function SubscriptionsStep() {
             aria-label="Paste one URL or Substack handle per line"
             placeholder={"bytebytego\nhttps://www.lennysnewsletter.com\ngarymarcus"}
             value={bulkText}
+            disabled={busy}
             onChange={(e) => setBulkText(e.target.value)}
             rows={6}
             style={{ width: "100%", fontSize: 14, padding: "8px 10px", boxSizing: "border-box", fontFamily: "monospace" }}

@@ -1,6 +1,8 @@
 import { convexTest } from "convex-test";
+import { v } from "convex/values";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
+import { internalAction } from "./_generated/server";
 import { TEST_SEND_INTERVAL_MS } from "./account";
 import schema from "./schema";
 import { parseSearchResults } from "./subscriptions";
@@ -10,7 +12,16 @@ const CLERK_ID = "user_onboarding_test";
 const SENDER_DOMAIN = "mail.test.example";
 
 async function setup() {
-  const t = convexTest(schema, modules);
+  const resolve = vi.fn((_input: string): { feedUrl: string; title: string } | null => null);
+  const t = convexTest(schema, {
+    ...modules,
+    "./feedFetch.ts": async () => ({
+      resolve: internalAction({
+        args: { input: v.string() },
+        handler: (_ctx, { input }) => resolve(input),
+      }),
+    }),
+  });
   await t.run(async (ctx) => {
     await ctx.db.insert("users", {
       clerkUserId: CLERK_ID,
@@ -19,15 +30,7 @@ async function setup() {
       createdAt: 0,
     });
   });
-  return { t, as: t.withIdentity({ subject: CLERK_ID }) };
-}
-
-function rssResponse(title: string, url: string): Response {
-  const res = new Response(`<?xml version="1.0"?><rss><channel><title>${title}</title></channel></rss>`, {
-    status: 200,
-  });
-  Object.defineProperty(res, "url", { value: url });
-  return res;
+  return { t, as: t.withIdentity({ subject: CLERK_ID }), resolve };
 }
 
 beforeEach(() => {
@@ -138,16 +141,16 @@ describe("Kindle step", () => {
 });
 
 describe("subscriptions", () => {
-  test("add resolves a Substack handle to its feed, stores it once, and lists it", async () => {
-    const { as } = await setup();
-    const fetchMock = vi.fn(async (url: string) =>
-      rssResponse("ByteByteGo Newsletter", url),
+  test("add stores a resolved feed once and lists it", async () => {
+    const { as, resolve } = await setup();
+    resolve.mockImplementation((input) =>
+      input === "bytebytego"
+        ? { feedUrl: "https://bytebytego.substack.com/feed", title: "ByteByteGo Newsletter" }
+        : null,
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     const first = await as.action(api.subscriptions.add, { input: "bytebytego" });
     expect(first).toEqual({ status: "added", title: "ByteByteGo Newsletter" });
-    expect(fetchMock.mock.calls[0][0]).toBe("https://bytebytego.substack.com/feed");
     expect(await as.action(api.subscriptions.add, { input: "bytebytego" })).toMatchObject({
       status: "exists",
     });
@@ -156,58 +159,8 @@ describe("subscriptions", () => {
     ]);
   });
 
-  test("add follows an HTML page's alternate feed link", async () => {
-    const { as } = await setup();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "https://example.org/feed") return new Response("nope", { status: 404 });
-        if (url === "https://example.org/") {
-          const res = new Response('<html><link rel="alternate" type="application/rss+xml" href="/rss.xml">');
-          Object.defineProperty(res, "url", { value: url });
-          return res;
-        }
-        return rssResponse("Example Blog", url);
-      }),
-    );
-    const result = await as.action(api.subscriptions.add, { input: "example.org" });
-    expect(result.title).toBe("Example Blog");
-    expect((await as.query(api.subscriptions.list, {}))[0].feedUrl).toBe("https://example.org/rss.xml");
-  });
-
-  test("a redirect to a private address is refused before it is requested", async () => {
-    const { as } = await setup();
-    const fetchMock = vi.fn(async (url: string) => {
-      if (url === "https://evil.substack.com/feed") {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "http://169.254.169.254/latest/meta-data" },
-        });
-      }
-      return rssResponse("Should not be fetched", url);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    await expect(as.action(api.subscriptions.add, { input: "evil" })).rejects.toThrow(/feed/);
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(["https://evil.substack.com/feed"]);
-  });
-
-  test("a redirect to a public feed is followed", async () => {
-    const { as } = await setup();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url === "https://moved.substack.com/feed"
-          ? new Response(null, { status: 301, headers: { location: "https://www.moved.example/feed" } })
-          : rssResponse("Moved", url),
-      ),
-    );
-    await as.action(api.subscriptions.add, { input: "moved" });
-    expect((await as.query(api.subscriptions.list, {}))[0].feedUrl).toBe("https://www.moved.example/feed");
-  });
-
   test("add reports when no feed can be found", async () => {
     const { as } = await setup();
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html></html>", { status: 200 })));
     await expect(as.action(api.subscriptions.add, { input: "example.org" })).rejects.toThrow(/feed/);
   });
 
@@ -245,7 +198,7 @@ describe("subscriptions", () => {
 
 describe("subscription limit", () => {
   test("a full list is reported without fetching anything", async () => {
-    const { t, as } = await setup();
+    const { t, as, resolve } = await setup();
     await t.run(async (ctx) => {
       const user = await ctx.db.query("users").first();
       const { MAX_SUBSCRIPTIONS } = await import("./subscriptions");
@@ -253,10 +206,8 @@ describe("subscription limit", () => {
         await ctx.db.insert("subscriptions", { userId: user!._id, feedUrl: `https://p${i}.example/feed`, title: `P${i}`, addedAt: 0 });
       }
     });
-    const fetchMock = vi.fn();
-    vi.stubGlobal("fetch", fetchMock);
     expect(await as.action(api.subscriptions.add, { input: "bytebytego" })).toMatchObject({ status: "full" });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
   });
 });
 

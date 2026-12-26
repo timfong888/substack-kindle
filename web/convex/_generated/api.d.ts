@@ -15,6 +15,7 @@ import type {
 } from "convex/server";
 import type * as account from "../account.js";
 import type * as digest from "../digest.js";
+import type * as feedFetch from "../feedFetch.js";
 import type * as feeds from "../feeds.js";
 import type * as http from "../http.js";
 import type * as inbound from "../inbound.js";
@@ -35,6 +36,7 @@ import type * as users from "../users.js";
 declare const fullApi: ApiFromModules<{
   account: typeof account;
   digest: typeof digest;
+  feedFetch: typeof feedFetch;
   feeds: typeof feeds;
   http: typeof http;
   inbound: typeof inbound;

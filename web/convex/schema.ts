@@ -2,6 +2,7 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
 export const emailKind = v.union(v.literal("newsletter"), v.literal("confirmation"));
+export const digestChunk = v.object({ digestKey: v.string(), postKeys: v.array(v.string()) });
 
 export default defineSchema({
   users: defineTable({
@@ -22,10 +23,14 @@ export default defineSchema({
     // "Send my first digest": the digest runner picks this up and clears it.
     digestRequestedAt: v.optional(v.number()),
     lastDigestAt: v.optional(v.number()),
-    // Written just before a digest is sent and cleared once it is recorded, so a
-    // retry after "sent but not recorded" finishes that exact digest instead of
-    // building a new one that would repeat its posts.
-    pendingDigest: v.optional(v.object({ digestKey: v.string(), postKeys: v.array(v.string()) })),
+    feedResumeAfter: v.optional(v.string()),
+    // The next chunk and ordered remainder are stored before any sends, so
+    // retries keep the same chunk boundaries and idempotency keys.
+    pendingDigest: v.optional(v.object({
+      ...digestChunk.fields,
+      remaining: v.optional(v.array(digestChunk)),
+      resumeAfter: v.optional(v.string()),
+    })),
   })
     .index("byClerkUserId", ["clerkUserId"])
     .index("byProxyAddress", ["proxyAddress"])
