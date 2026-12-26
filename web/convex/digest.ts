@@ -29,6 +29,20 @@ function hex(bytes: ArrayBuffer) {
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function withResume(message: string, resumeAfter: string | undefined) {
+  if (resumeAfter === undefined) return message;
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(resumeAfter));
+  return `${message}:resume-after:${hex(hash)}`;
+}
+
+function finishPass(resumeAfter: string | undefined, now: number) {
+  return {
+    pendingDigest: undefined,
+    feedResumeAfter: resumeAfter,
+    ...(resumeAfter === undefined ? { lastDigestAt: now, digestRequestedAt: undefined } : {}),
+  };
+}
+
 /** hex(HMAC-SHA256(secret, message)). */
 export async function hmacHex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
@@ -66,7 +80,8 @@ export const targets = query({
     for (const user of await ctx.db.query("users").collect()) {
       if (!user.kindleConfirmedAt || !user.kindleEmail || !user.senderToken) continue;
       const requested =
-        user.digestRequestedAt !== undefined || user.pendingDigest !== undefined;
+        user.digestRequestedAt !== undefined || user.pendingDigest !== undefined ||
+        user.feedResumeAfter !== undefined;
       const due = user.lastDigestAt === undefined || user.lastDigestAt < latestDailySlot(now);
       if (!requested && !due) continue;
       const feeds = await ctx.db
@@ -88,6 +103,7 @@ export const targets = query({
         deliveredKeys: [...new Set(recent.filter((d) => d.status === "sent").map((d) => d.postKey))],
         lastDigestAt: user.lastDigestAt ?? null,
         pendingDigest: user.pendingDigest ?? null,
+        feedResumeAfter: user.feedResumeAfter ?? null,
       });
     }
     return out;
@@ -96,8 +112,8 @@ export const targets = query({
 
 /**
  * Record a sent chunk and move the pending marker to the next chunk in the same
- * mutation. Only the final chunk stamps lastDigestAt and clears the request.
- * Signature message: `record-digest:<userId>:<digestKey>:<issuedAt>`.
+ * mutation. Only the final chunk of a completed feed pass closes the daily slot.
+ * An empty post list retires a chunk without recording any deliveries.
  */
 export const recordDigest = mutation({
   args: {
@@ -112,16 +128,18 @@ export const recordDigest = mutation({
         hash: v.string(),
       }),
     ),
+    resumeAfter: v.optional(v.string()),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, digestKey, posts, issuedAt, signature }) => {
-    await assertSigned(`record-digest:${userId}:${digestKey}:${issuedAt}`, issuedAt, signature);
+  handler: async (ctx, { userId, digestKey, posts, resumeAfter, issuedAt, signature }) => {
+    const message = await withResume(`record-digest:${userId}:${digestKey}:${issuedAt}`, resumeAfter);
+    await assertSigned(message, issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
     const pending = user.pendingDigest;
     // A retry of an earlier record must not advance the current chunk.
-    if (pending && pending.digestKey !== digestKey) return;
+    if (pending ? pending.digestKey !== digestKey : user.feedResumeAfter !== undefined) return;
     const now = Date.now();
     for (const p of posts) {
       const post = await ctx.db
@@ -158,18 +176,18 @@ export const recordDigest = mutation({
       });
     }
     const remaining = pending?.remaining;
-    if (remaining?.length) {
+    if (pending && remaining?.length) {
       const next = remaining[0];
       await ctx.db.patch(userId, {
-        pendingDigest: remaining.length > 1 ? { ...next, remaining: remaining.slice(1) } : next,
+        pendingDigest: {
+          ...next,
+          remaining: remaining.length > 1 ? remaining.slice(1) : undefined,
+          resumeAfter: pending.resumeAfter,
+        },
       });
       return;
     }
-    await ctx.db.patch(userId, {
-      lastDigestAt: now,
-      digestRequestedAt: undefined,
-      pendingDigest: undefined,
-    });
+    await ctx.db.patch(userId, finishPass(resumeAfter ?? pending?.resumeAfter, now));
   },
 });
 
@@ -185,39 +203,38 @@ export const beginDigest = mutation({
     digestKey: v.string(),
     postKeys: v.array(v.string()),
     remaining: v.optional(v.array(digestChunk)),
+    resumeAfter: v.optional(v.string()),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, digestKey, postKeys, remaining, issuedAt, signature }) => {
+  handler: async (ctx, { userId, digestKey, postKeys, remaining, resumeAfter, issuedAt, signature }) => {
     let message = `begin-digest:${userId}:${digestKey}:${issuedAt}`;
     if (remaining?.length) {
       const chunks = JSON.stringify(remaining.map((chunk) => [chunk.digestKey, chunk.postKeys]));
       const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chunks));
       message += `:${hex(hash)}`;
     }
-    await assertSigned(message, issuedAt, signature);
+    await assertSigned(await withResume(message, resumeAfter), issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
     await ctx.db.patch(userId, {
-      pendingDigest: remaining?.length ? { digestKey, postKeys, remaining } : { digestKey, postKeys },
+      pendingDigest: { digestKey, postKeys, remaining: remaining?.length ? remaining : undefined, resumeAfter },
     });
   },
 });
 
 /**
- * Nothing new to send: stamp lastDigestAt so the user isn't retried every run,
- * and clear a pending request. Signature message: `no-digest:<userId>:<issuedAt>`.
+ * Nothing new to send in this slice: advance the cursor or close the daily slot.
  */
 export const markNoDigest = mutation({
-  args: { userId: v.id("users"), issuedAt: v.number(), signature: v.string() },
-  handler: async (ctx, { userId, issuedAt, signature }) => {
-    await assertSigned(`no-digest:${userId}:${issuedAt}`, issuedAt, signature);
+  args: {
+    userId: v.id("users"), issuedAt: v.number(), signature: v.string(), resumeAfter: v.optional(v.string()),
+  },
+  handler: async (ctx, { userId, issuedAt, signature, resumeAfter }) => {
+    const message = await withResume(`no-digest:${userId}:${issuedAt}`, resumeAfter);
+    await assertSigned(message, issuedAt, signature);
     const user = await ctx.db.get(userId);
-    if (user === null) return;
-    await ctx.db.patch(userId, {
-      lastDigestAt: Date.now(),
-      digestRequestedAt: undefined,
-      pendingDigest: undefined,
-    });
+    if (user === null || user.pendingDigest !== undefined) return;
+    await ctx.db.patch(userId, finishPass(resumeAfter, Date.now()));
   },
 });

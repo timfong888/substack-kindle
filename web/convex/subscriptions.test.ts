@@ -118,21 +118,23 @@ describe("bulkAdd", () => {
     expect(result.full).toBe(true);
   });
 
-  test("reports unprocessed unique inputs as failed when the discovery deadline elapses", async () => {
+  test("returns unfinished and unchecked inputs for retry without counting them as not found", async () => {
     const { as, resolve } = await setup();
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       resolve.mockImplementation((input) => {
-        if (input !== "first") throw new Error("The discovery deadline has already elapsed");
-        vi.setSystemTime(Date.now() + 8 * 60_000);
-        return substackFeed(input, "First");
+        if (input === "first") return substackFeed(input, "First");
+        if (input === "interrupted") vi.setSystemTime(Date.now() + 8 * 60_000);
+        return null;
       });
 
       const result = await as.action(api.subscriptions.bulkAdd, {
-        inputs: ["first", "not-started", "not-started ", "also-not-started", ""],
+        inputs: ["first", "invalid", "interrupted", "not-started", "not-started ", ""],
       });
-      expect(result).toEqual({ added: 1, exists: 0, failed: 2, full: false });
-      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({
+        added: 1, exists: 0, failed: 1, full: false, unchecked: ["interrupted", "not-started"],
+      });
+      expect(resolve.mock.calls.map(([input]) => input)).toEqual(["first", "invalid", "interrupted"]);
       expect(await as.query(api.subscriptions.list, {})).toMatchObject([{ title: "First" }]);
     } finally {
       vi.useRealTimers();
@@ -142,7 +144,7 @@ describe("bulkAdd", () => {
   test("empty inputs list returns zeroed result", async () => {
     const { as } = await setup();
     const result = await as.action(api.subscriptions.bulkAdd, { inputs: [] });
-    expect(result).toEqual({ added: 0, exists: 0, failed: 0, full: false });
+    expect(result).toEqual({ added: 0, exists: 0, failed: 0, full: false, unchecked: [] });
   });
 
   test("blank lines in the input are skipped silently", async () => {
@@ -150,7 +152,7 @@ describe("bulkAdd", () => {
     const result = await as.action(api.subscriptions.bulkAdd, {
       inputs: ["", "   ", "\t"],
     });
-    expect(result).toEqual({ added: 0, exists: 0, failed: 0, full: false });
+    expect(result).toEqual({ added: 0, exists: 0, failed: 0, full: false, unchecked: [] });
   });
 
   test("rejects arrays exceeding MAX_BULK_INPUTS with a clear error", async () => {

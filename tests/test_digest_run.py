@@ -371,25 +371,16 @@ def test_only_a_completed_idempotent_send_counts_as_already_sent():
     assert not is_already_sent(ResendError("Resend returned HTTP 500: internal_server_error"))
 
 
-def test_pending_digest_with_posts_gone_from_feed_is_a_failure_not_empty():
-    # Pending digest (posts sent but not recorded). The posts have since rolled out
-    # of the feed window. Without the fix, markNoDigest is called, advancing the
-    # daily slot without recording the original delivery — opening the door to a
-    # duplicate send when the posts reappear within the lookback window.
-    pending = {"digestKey": "digest-user1-pendingkey", "postKeys": ["https://a.example.com/p/old"]}
-    convex = FakeConvex([_target(deliveredKeys=[], pendingDigest=pending, feedUrls=[])])
+def test_pending_digest_with_no_remaining_posts_retires_without_sending():
+    pending = {"digestKey": "saved", "postKeys": ["https://a.example.com/p/ancient"]}
+    convex = FakeConvex([_target(pendingDigest=pending)])
     send = FakeSender()
-    # Expect failure (FeedsUnavailable), not empty; no mutations must be called.
-    summary = run_digests(
-        convex=convex,
-        secret=SECRET,
-        http_get=lambda url: b"",
-        send=send,
-        now=NOW,
-        clock=lambda: NOW,
-    )
-    assert summary.failed == 1 and summary.empty == 0
-    assert convex.mutations == []  # daily slot and pending state stay intact
+    summary = _run(convex, send)
+    assert summary.empty == 1 and summary.failed == 0
+    assert send.calls == []
+    [(path, args)] = convex.mutations
+    assert path == "digest:recordDigest"
+    assert (args["digestKey"], args["posts"]) == ("saved", [])
 
 
 def test_a_pending_digest_is_finished_before_new_posts_are_considered():
@@ -555,18 +546,30 @@ def test_pending_multipart_replays_each_saved_chunk_before_considering_new_posts
     ]
 
 
-def test_incomplete_pending_chunk_is_not_resent_or_recorded():
+def test_pending_replay_drops_missing_posts_without_blocking_later_chunks():
     pending = {
         "digestKey": "saved",
         "postKeys": ["https://a.example.com/p/fresh", "missing-post"],
+        "remaining": [
+            {"digestKey": "gone", "postKeys": ["another-missing-post"]},
+            {"digestKey": "later", "postKeys": ["https://a.example.com/p/old"]},
+        ],
     }
     convex = FakeConvex([_target(pendingDigest=pending)])
     send = FakeSender()
 
     summary = _run(convex, send)
 
-    assert summary.failed == 1
-    assert send.calls == convex.mutations == []
+    assert summary.sent == 1 and summary.failed == 0
+    assert [call["idempotency_key"] for call in send.calls] == ["saved", "later"]
+    assert [
+        (path, args["digestKey"], [p["key"] for p in args["posts"]])
+        for path, args in convex.mutations
+    ] == [
+        ("digest:recordDigest", "saved", ["https://a.example.com/p/fresh"]),
+        ("digest:recordDigest", "gone", []),
+        ("digest:recordDigest", "later", ["https://a.example.com/p/old"]),
+    ]
 
 
 # ---------------------------------------------------------------- byte cap (finding #5)
@@ -688,23 +691,50 @@ def test_safe_http_get_cancels_a_stalled_stream_and_closes_it(monkeypatch):
     assert closed
 
 
-def test_feed_budget_exhaustion_does_not_send_partial_digest_or_block_next_user(monkeypatch):
-    ticks = iter([0, 1, 60, 60, 61])
+def test_feed_budget_keeps_last_success_and_resumes_unchecked_feeds_next_run(monkeypatch):
+    a, b = ("https://a.example.com/feed", "https://b.example.com/feed")
+    ticks = iter([0, 60, 0, 60])
     monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
-    convex = FakeConvex(
-        [
-            _target(feedUrls=["https://a.example.com/feed", "https://slow.example.com/feed"]),
-            _target(userId="user2"),
-        ]
-    )
+    convex = FakeConvex([_target(feedUrls=[b, a])])
+    send = FakeSender()
+    fetched = []
+
+    def get(url):
+        fetched.append(url)
+        return FEED_A if url == a else FEED_TWO_FRESH
+
+    def run():
+        return run_digests(convex=convex, secret=SECRET, http_get=get, send=send, now=NOW)
+
+    assert run().sent == 1
+    assert fetched == [a]
+    [(begin, args), (record, delivery)] = convex.mutations
+    assert (begin, args["resumeAfter"], record) == ("digest:beginDigest", a, "digest:recordDigest")
+    assert [p["key"] for p in delivery["posts"]] == ["https://a.example.com/p/fresh"]
+
+    convex.targets = [_target(feedUrls=[b, a], feedResumeAfter=args["resumeAfter"])]
+    convex.mutations.clear()
+    assert run().sent == 1
+    assert fetched == [a, b]
+    assert "resumeAfter" not in convex.mutations[0][1]
+    assert len(send.calls) == 2
+
+
+def test_budget_cut_during_replay_leaves_unchecked_feeds_eligible(monkeypatch):
+    a, b = ("https://a.example.com/feed", "https://b.example.com/feed")
+    ticks = iter([0, 60])
+    monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
+    pending = {
+        "digestKey": "saved",
+        "postKeys": ["https://a.example.com/p/fresh", "https://b.example.com/p/unread"],
+    }
+    convex = FakeConvex([_target(feedUrls=[a, b], pendingDigest=pending)])
     send = FakeSender()
 
-    summary = run_digests(
-        convex=convex, secret=SECRET, http_get=lambda url: FEED_A, send=send, now=NOW
-    )
-
-    assert (summary.failed, summary.sent) == (1, 1)
-    assert [args["userId"] for _, args in convex.mutations] == ["user2", "user2"]
+    assert _run(convex, send).sent == 1
+    [(path, args)] = convex.mutations
+    assert (path, args["digestKey"], args["resumeAfter"]) == ("digest:recordDigest", "saved", a)
+    assert [p["key"] for p in args["posts"]] == ["https://a.example.com/p/fresh"]
 
 
 # ---------------------------------------------------------------- content type (finding #7)

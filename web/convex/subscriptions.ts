@@ -118,6 +118,7 @@ export type BulkAddResult = {
   exists: number;
   failed: number;
   full: boolean;
+  unchecked: string[];
 };
 
 /**
@@ -140,29 +141,31 @@ export const bulkAdd = action({
       clerkUserId: identity.subject,
     });
     if (account === null) throw new Error("Your account isn't ready yet");
-    if (account.full) return { added: 0, exists: 0, failed: 0, full: true };
-    const { userId } = account;
-
-    const result: BulkAddResult = { added: 0, exists: 0, failed: 0, full: false };
     // Deduplicate raw inputs before resolving to avoid redundant network calls.
     const uniqueInputs = [...new Set(inputs.map((s) => s.trim()).filter(Boolean))];
+    const result: BulkAddResult = { added: 0, exists: 0, failed: 0, full: account.full, unchecked: [] };
+    if (account.full) return { ...result, unchecked: uniqueInputs };
+    const { userId } = account;
     // Also deduplicate resolved feed URLs within this batch so we don't insert twice.
     const seenFeedUrls = new Set<string>();
 
     const deadline = Date.now() + BULK_DISCOVERY_BUDGET_MS;
     for (const [index, trimmed] of uniqueInputs.entries()) {
       if (Date.now() >= deadline) {
-        result.failed += uniqueInputs.length - index;
+        result.unchecked = uniqueInputs.slice(index);
         break;
       }
       let feed: { feedUrl: string; title: string } | null = null;
       try {
         feed = await ctx.runAction(internal.feedFetch.resolve, { input: trimmed, deadline });
       } catch {
-        result.failed++;
-        continue;
+        // A lookup interrupted by the import deadline is eligible for retry.
       }
       if (feed === null) {
+        if (Date.now() >= deadline) {
+          result.unchecked = uniqueInputs.slice(index);
+          break;
+        }
         result.failed++;
         continue;
       }
@@ -175,8 +178,8 @@ export const bulkAdd = action({
       if (status === "added") result.added++;
       else if (status === "exists") result.exists++;
       else {
-        // "full" — stop processing, any remaining items are dropped
         result.full = true;
+        result.unchecked = uniqueInputs.slice(index + 1);
         break;
       }
     }

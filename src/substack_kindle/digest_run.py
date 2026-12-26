@@ -27,6 +27,7 @@ import ipaddress
 import json
 import os
 import sys
+from bisect import bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -248,7 +249,7 @@ def _epub_to_send(
     return plan.parts[0], plan.filenames[0], plan.content_type
 
 
-PostChunk = tuple[str, list[Any], bytes, str, str]
+PostChunk = tuple[str, list[Any], tuple[bytes, str, str] | None]
 
 
 def _build_post_chunks(
@@ -259,17 +260,14 @@ def _build_post_chunks(
 ) -> list[PostChunk]:
     """Split posts at post boundaries until each EPUB fits within max_message_bytes.
 
-    Each element is (digest_key, posts, send_bytes, filename, content_type).
+    Each element contains the key, posts, and attachment.
     Raises DigestTooLarge if a single post's EPUB can't fit within the cap.
     """
     if not posts:
         return []
     digest_key = _post_chunk_key(user_id, posts)
     try:
-        send_bytes, filename, content_type = _epub_to_send(
-            posts, digest_key, now, max_message_bytes
-        )
-        return [(digest_key, posts, send_bytes, filename, content_type)]
+        return [(digest_key, posts, _epub_to_send(posts, digest_key, now, max_message_bytes))]
     except DigestTooLarge:
         if len(posts) == 1:
             raise
@@ -285,12 +283,12 @@ def _rebuild_pending(
     by_key = {post.guid: post for post in posts}
     for chunk in (pending, *pending.get("remaining", [])):
         key = chunk["digestKey"]
-        try:
-            chunk_posts = [by_key[post_key] for post_key in chunk["postKeys"]]
-        except KeyError:
-            raise FeedsUnavailable("pending digest post set is incomplete") from None
-        payload, filename, content_type = _epub_to_send(chunk_posts, key, now, max_message_bytes)
-        yield key, chunk_posts, payload, filename, content_type
+        chunk_posts = [by_key[post_key] for post_key in chunk["postKeys"] if post_key in by_key]
+        attachment = (
+            _epub_to_send(chunk_posts, key, now, max_message_bytes) if chunk_posts else None
+        )
+        # Preserve the original key: Resend may have accepted an earlier attempt.
+        yield key, chunk_posts, attachment
 
 
 def _cover(posts: list[Any], now: datetime, publications: int) -> bytes | None:
@@ -309,11 +307,13 @@ def _cover(posts: list[Any], now: datetime, publications: int) -> bytes | None:
         return None
 
 
-def _readable_feeds(urls: list[str], http_get: Callable[[str], bytes | str]) -> dict[str, Any]:
-    """Fetch and parse-check feeds without disclosing publication or URL in logs."""
-    good: dict[str, Any] = {}
+def _readable_feeds(
+    urls: list[str], http_get: Callable[[str], bytes | str]
+) -> tuple[dict[str, bytes | str], str | None]:
+    """Read a feed slice and return the last attempted URL if more remain."""
+    good: dict[str, bytes | str] = {}
     deadline = monotonic() + _USER_FEED_BUDGET
-    for url in urls:
+    for index, url in enumerate(urls):
         try:
             body = http_get(url)
             parse_feed(body)
@@ -321,9 +321,16 @@ def _readable_feeds(urls: list[str], http_get: Callable[[str], bytes | str]) -> 
             print(f"digest: 1 feed skipped: {type(exc).__name__}", file=sys.stderr)
         else:
             good[url] = body
-        if monotonic() >= deadline:
-            raise FeedsUnavailable("user feed budget exceeded")
-    return good
+        if monotonic() >= deadline and index + 1 < len(urls):
+            return good, url
+    return good, None
+
+
+def _with_resume(message: str, args: dict[str, Any], resume_after: str | None) -> str:
+    if resume_after is None:
+        return message
+    args["resumeAfter"] = resume_after
+    return f"{message}:resume-after:{hashlib.sha256(resume_after.encode()).hexdigest()}"
 
 
 def _digest_one(
@@ -342,21 +349,26 @@ def _digest_one(
         whitelist_email=target["sender"], kindle_email=target["kindleEmail"]
     )
     delivered = set(target.get("deliveredKeys") or [])
-    urls = list(target["feedUrls"])
-    feeds = _readable_feeds(urls, http_get)
-    if urls and not feeds:
-        # Every feed failed (outage, timeouts): leave the request and the daily
-        # slot open so the next run retries, instead of recording "nothing new".
-        raise FeedsUnavailable(f"0 of {len(urls)} feeds readable")
-    posts = fetch_posts(
-        feeds.__getitem__,
-        feed_urls=list(feeds),
-        window_start=now - timedelta(days=LOOKBACK_DAYS),
-        window_end=now,
-    )
     pending = target.get("pendingDigest")
+    cursor = target.get("feedResumeAfter")
+    urls = sorted(target["feedUrls"])
+    start = bisect_right(urls, cursor) if cursor is not None else 0
+    end = pending.get("resumeAfter") if pending else None
+    urls = urls[start:bisect_right(urls, end) if end is not None else len(urls)]
+    feeds, resume_after = _readable_feeds(urls, http_get)
+    if urls and not feeds and resume_after is None and (pending or cursor is None):
+        raise FeedsUnavailable("all feeds in this pass were unreadable")
+    posts = (
+        fetch_posts(
+            feeds.__getitem__,
+            feed_urls=list(feeds),
+            window_start=now - timedelta(days=LOOKBACK_DAYS),
+            window_end=now,
+        )
+        if feeds else []
+    )
     if pending:
-        # Resume exactly the checkpointed chunks; unrelated new posts wait.
+        # Unchecked feeds remain eligible for the next pass if replay hits the budget.
         chunks = _rebuild_pending(pending, posts, now, max_message_bytes)
     else:
         fresh = []
@@ -366,23 +378,20 @@ def _digest_one(
                 fresh.append(post)
         if not fresh:
             issued = _ms(clock())
-            convex.mutation(
-                "digest:markNoDigest",
-                {
-                    "userId": user_id,
-                    "issuedAt": float(issued),
-                    "signature": sign(secret, f"no-digest:{user_id}:{issued}"),
-                },
+            args: dict[str, Any] = {"userId": user_id, "issuedAt": float(issued)}
+            args["signature"] = sign(
+                secret, _with_resume(f"no-digest:{user_id}:{issued}", args, resume_after)
             )
+            convex.mutation("digest:markNoDigest", args)
             return "empty"
 
         fresh = sorted(fresh, key=lambda p: p.published)[-MAX_POSTS:]
         plan = _build_post_chunks(fresh, user_id, now, max_message_bytes)
-        key, first, *_ = plan[0]
-        remaining = [(key, [p.guid for p in chunk]) for key, chunk, *_ in plan[1:]]
+        key, first, _ = plan[0]
+        remaining = [(key, [p.guid for p in chunk]) for key, chunk, _ in plan[1:]]
         issued = _ms(clock())
         message = f"begin-digest:{user_id}:{key}:{issued}"
-        args: dict[str, Any] = {
+        args = {
             "userId": user_id,
             "digestKey": key,
             "postKeys": [p.guid for p in first],
@@ -394,46 +403,51 @@ def _digest_one(
             args["remaining"] = [
                 {"digestKey": key, "postKeys": post_keys} for key, post_keys in remaining
             ]
-        args["signature"] = sign(secret, message)
+        args["signature"] = sign(secret, _with_resume(message, args, resume_after))
         convex.mutation("digest:beginDigest", args)
         chunks = iter(plan)
 
     def _record(digest_key: str, chunk_posts: list[Any]) -> None:
         issued = _ms(clock())
-        convex.mutation(
-            "digest:recordDigest",
-            {
-                "userId": user_id,
-                "digestKey": digest_key,
-                "posts": [
-                    {
-                        "key": p.guid,
-                        **({"url": p.guid} if p.guid.startswith("https://") else {}),
-                        "title": p.title,
-                        "publication": p.sender,
-                        "hash": hashlib.sha256(p.markdown.encode()).hexdigest(),
-                    }
-                    for p in chunk_posts
-                ],
-                "issuedAt": float(issued),
-                "signature": sign(secret, f"record-digest:{user_id}:{digest_key}:{issued}"),
-            },
+        args = {
+            "userId": user_id,
+            "digestKey": digest_key,
+            "posts": [
+                {
+                    "key": p.guid,
+                    **({"url": p.guid} if p.guid.startswith("https://") else {}),
+                    "title": p.title,
+                    "publication": p.sender,
+                    "hash": hashlib.sha256(p.markdown.encode()).hexdigest(),
+                }
+                for p in chunk_posts
+            ],
+            "issuedAt": float(issued),
+        }
+        message = f"record-digest:{user_id}:{digest_key}:{issued}"
+        args["signature"] = sign(
+            secret, _with_resume(message, args, resume_after if pending else None)
         )
+        convex.mutation("digest:recordDigest", args)
 
-    for digest_key, chunk_posts, send_bytes, filename, content_type in chunks:
-        try:
-            send(
-                epub_bytes=send_bytes,
-                to=target["kindleEmail"],
-                from_=target["sender"],
-                filename=filename,
-                content_type=content_type,
-                idempotency_key=digest_key,
-            )
-        except AlreadySent:
-            pass
+    sent = False
+    for digest_key, chunk_posts, attachment in chunks:
+        if attachment is not None:
+            send_bytes, filename, content_type = attachment
+            try:
+                send(
+                    epub_bytes=send_bytes,
+                    to=target["kindleEmail"],
+                    from_=target["sender"],
+                    filename=filename,
+                    content_type=content_type,
+                    idempotency_key=digest_key,
+                )
+            except AlreadySent:
+                pass
+            sent = True
         _record(digest_key, chunk_posts)
-    return "sent"
+    return "sent" if sent else "empty"
 
 
 def run_digests(

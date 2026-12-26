@@ -23,11 +23,13 @@ export default defineSchema({
     // "Send my first digest": the digest runner picks this up and clears it.
     digestRequestedAt: v.optional(v.number()),
     lastDigestAt: v.optional(v.number()),
+    feedResumeAfter: v.optional(v.string()),
     // The next chunk and ordered remainder are stored before any sends, so
     // retries keep the same chunk boundaries and idempotency keys.
     pendingDigest: v.optional(v.object({
       ...digestChunk.fields,
       remaining: v.optional(v.array(digestChunk)),
+      resumeAfter: v.optional(v.string()),
     })),
   })
     .index("byClerkUserId", ["clerkUserId"])

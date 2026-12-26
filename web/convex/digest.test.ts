@@ -97,6 +97,7 @@ describe("targets", () => {
         deliveredKeys: [],
         lastDigestAt: null,
         pendingDigest: null,
+        feedResumeAfter: null,
       },
     ]);
   });
@@ -235,6 +236,33 @@ describe("recordDigest", () => {
       }),
     ).rejects.toThrow(/Unauthorized/);
   });
+});
+
+test("a feed continuation survives delivery and an empty pass closes the slot", async () => {
+  const { t, userId } = await setup({ lastDigestAt: Date.now() });
+  const issuedAt = Date.now();
+  const resumeAfter = "https://a.substack.com/feed";
+  const digestKey = "partial";
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(resumeAfter));
+  const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const postKeys = ["https://a.substack.com/p/one"];
+
+  await t.mutation(api.digest.beginDigest, {
+    userId, issuedAt, digestKey, postKeys, resumeAfter,
+    signature: await hmacHex(SECRET, `begin-digest:${userId}:${digestKey}:${issuedAt}:resume-after:${hex}`),
+  });
+  await t.mutation(api.digest.recordDigest, {
+    userId, issuedAt, digestKey,
+    posts: postKeys.map((key) => ({ key, title: "One", publication: "A", hash: "h1" })),
+    signature: await hmacHex(SECRET, `record-digest:${userId}:${digestKey}:${issuedAt}`),
+  });
+  const [continued] = await t.query(api.digest.targets, await signedTargets());
+  expect(continued).toMatchObject({ feedResumeAfter: resumeAfter, pendingDigest: null, deliveredKeys: postKeys });
+
+  await t.mutation(api.digest.markNoDigest, {
+    userId, issuedAt, signature: await hmacHex(SECRET, `no-digest:${userId}:${issuedAt}`),
+  });
+  expect(await t.query(api.digest.targets, await signedTargets())).toEqual([]);
 });
 
 describe("markNoDigest", () => {
