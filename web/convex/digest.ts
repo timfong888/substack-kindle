@@ -6,6 +6,7 @@ import type { Id } from "./_generated/dataModel";
 import { mutation, query } from "./_generated/server";
 import { senderAddress } from "./kindle";
 import { constantTimeEqual, MAX_SKEW_MS } from "./pipeline";
+import { digestChunk } from "./schema";
 
 /**
  * Scheduled digests go out once per day, at the first runner pass after this
@@ -24,6 +25,10 @@ export function latestDailySlot(now: number): number {
 /** Post keys already delivered within this lookback are sent to the runner for dedup. */
 export const DEDUP_LOOKBACK_MS = 30 * 86_400_000;
 
+function hex(bytes: ArrayBuffer) {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** hex(HMAC-SHA256(secret, message)). */
 export async function hmacHex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
@@ -34,8 +39,7 @@ export async function hmacHex(secret: string, message: string): Promise<string> 
     false,
     ["sign"],
   );
-  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(message));
-  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("");
+  return hex(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
 }
 
 async function assertSigned(message: string, issuedAt: number, signature: string) {
@@ -91,8 +95,8 @@ export const targets = query({
 });
 
 /**
- * Record a sent digest: upsert each post and revision, add a delivery per post,
- * stamp lastDigestAt and clear the pending request. Idempotent on digestKey.
+ * Record a sent chunk and move the pending marker to the next chunk in the same
+ * mutation. Only the final chunk stamps lastDigestAt and clears the request.
  * Signature message: `record-digest:<userId>:<digestKey>:<issuedAt>`.
  */
 export const recordDigest = mutation({
@@ -115,6 +119,9 @@ export const recordDigest = mutation({
     await assertSigned(`record-digest:${userId}:${digestKey}:${issuedAt}`, issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
+    const pending = user.pendingDigest;
+    // A retry of an earlier record must not advance the current chunk.
+    if (pending && pending.digestKey !== digestKey) return;
     const now = Date.now();
     for (const p of posts) {
       const post = await ctx.db
@@ -150,6 +157,14 @@ export const recordDigest = mutation({
         sentAt: now,
       });
     }
+    const remaining = pending?.remaining;
+    if (remaining?.length) {
+      const next = remaining[0];
+      await ctx.db.patch(userId, {
+        pendingDigest: remaining.length > 1 ? { ...next, remaining: remaining.slice(1) } : next,
+      });
+      return;
+    }
     await ctx.db.patch(userId, {
       lastDigestAt: now,
       digestRequestedAt: undefined,
@@ -159,22 +174,33 @@ export const recordDigest = mutation({
 });
 
 /**
- * Remember the digest about to be sent (key + post keys) before sending it.
- * Signature message: `begin-digest:<userId>:<digestKey>:<issuedAt>`.
+ * Remember the first chunk and all subsequent chunks before sending any of them.
+ * Signature message: `begin-digest:<userId>:<digestKey>:<issuedAt>` plus, when
+ * remaining is nonempty, `:` and SHA-256 hex of the compact JSON array of
+ * `[digestKey, postKeys]` pairs encoded as UTF-8.
  */
 export const beginDigest = mutation({
   args: {
     userId: v.id("users"),
     digestKey: v.string(),
     postKeys: v.array(v.string()),
+    remaining: v.optional(v.array(digestChunk)),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, digestKey, postKeys, issuedAt, signature }) => {
-    await assertSigned(`begin-digest:${userId}:${digestKey}:${issuedAt}`, issuedAt, signature);
+  handler: async (ctx, { userId, digestKey, postKeys, remaining, issuedAt, signature }) => {
+    let message = `begin-digest:${userId}:${digestKey}:${issuedAt}`;
+    if (remaining?.length) {
+      const chunks = JSON.stringify(remaining.map((chunk) => [chunk.digestKey, chunk.postKeys]));
+      const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chunks));
+      message += `:${hex(hash)}`;
+    }
+    await assertSigned(message, issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
-    await ctx.db.patch(userId, { pendingDigest: { digestKey, postKeys } });
+    await ctx.db.patch(userId, {
+      pendingDigest: remaining?.length ? { digestKey, postKeys, remaining } : { digestKey, postKeys },
+    });
   },
 });
 

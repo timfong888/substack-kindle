@@ -1,6 +1,8 @@
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { api, internal } from "./_generated/api";
+import { v } from "convex/values";
+import { api } from "./_generated/api";
+import { internalAction } from "./_generated/server";
 import { MAX_BULK_INPUTS, MAX_SUBSCRIPTIONS } from "./subscriptions";
 import schema from "./schema";
 import { modules } from "./test.setup";
@@ -8,7 +10,16 @@ import { modules } from "./test.setup";
 const CLERK_ID = "user_subs_test";
 
 async function setup() {
-  const t = convexTest(schema, modules);
+  const resolve = vi.fn((_input: string): { feedUrl: string; title: string } | null => null);
+  const t = convexTest(schema, {
+    ...modules,
+    "./feedFetch.ts": async () => ({
+      resolve: internalAction({
+        args: { input: v.string(), deadline: v.optional(v.number()) },
+        handler: (_ctx, { input }) => resolve(input),
+      }),
+    }),
+  });
   await t.run(async (ctx) => {
     await ctx.db.insert("users", {
       clerkUserId: CLERK_ID,
@@ -17,14 +28,11 @@ async function setup() {
       createdAt: 0,
     });
   });
-  return { t, as: t.withIdentity({ subject: CLERK_ID }) };
+  return { t, as: t.withIdentity({ subject: CLERK_ID }), resolve };
 }
 
-function rssResponse(title: string, url: string): Response {
-  const body = `<?xml version="1.0"?><rss><channel><title>${title}</title></channel></rss>`;
-  const res = new Response(body, { status: 200 });
-  Object.defineProperty(res, "url", { value: url });
-  return res;
+function substackFeed(input: string, title: string) {
+  return { feedUrl: `https://${input}.substack.com/feed`, title };
 }
 
 beforeEach(() => {
@@ -34,12 +42,11 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  vi.unstubAllGlobals();
 });
 
 describe("bulkAdd", () => {
   test("adds multiple feeds, deduplicates within batch, skips existing", async () => {
-    const { as, t } = await setup();
+    const { as, t, resolve } = await setup();
     // Pre-seed one existing subscription
     await t.run(async (ctx) => {
       const user = await ctx.db
@@ -54,18 +61,12 @@ describe("bulkAdd", () => {
       });
     });
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        if (url === "https://pub-a.substack.com/feed")
-          return Promise.resolve(rssResponse("Pub A", url));
-        if (url === "https://pub-b.substack.com/feed")
-          return Promise.resolve(rssResponse("Pub B", url));
-        if (url === "https://existing.substack.com/feed")
-          return Promise.resolve(rssResponse("Existing", url));
-        return Promise.resolve(new Response(null, { status: 404 }));
-      }),
-    );
+    resolve.mockImplementation((input) => {
+      if (input === "pub-a") return substackFeed(input, "Pub A");
+      if (input === "pub-b") return substackFeed(input, "Pub B");
+      if (input === "existing") return substackFeed(input, "Existing");
+      return null;
+    });
 
     const result = await as.action(api.subscriptions.bulkAdd, {
       inputs: [
@@ -87,7 +88,7 @@ describe("bulkAdd", () => {
   });
 
   test("stops and returns full:true when the subscription limit is reached mid-batch", async () => {
-    const { as, t } = await setup();
+    const { as, t, resolve } = await setup();
     await t.run(async (ctx) => {
       const user = await ctx.db
         .query("users")
@@ -104,13 +105,8 @@ describe("bulkAdd", () => {
       }
     });
 
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        const m = /https:\/\/(fill|overflow)\.substack\.com\/feed/.exec(url);
-        if (m) return Promise.resolve(rssResponse(m[1], url));
-        return Promise.resolve(new Response(null, { status: 404 }));
-      }),
+    resolve.mockImplementation((input) =>
+      input === "fill" || input === "overflow" ? substackFeed(input, input) : null,
     );
 
     const result = await as.action(api.subscriptions.bulkAdd, {
@@ -122,6 +118,27 @@ describe("bulkAdd", () => {
     expect(result.full).toBe(true);
   });
 
+  test("reports unprocessed unique inputs as failed when the discovery deadline elapses", async () => {
+    const { as, resolve } = await setup();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      resolve.mockImplementation((input) => {
+        if (input !== "first") throw new Error("The discovery deadline has already elapsed");
+        vi.setSystemTime(Date.now() + 8 * 60_000);
+        return substackFeed(input, "First");
+      });
+
+      const result = await as.action(api.subscriptions.bulkAdd, {
+        inputs: ["first", "not-started", "not-started ", "also-not-started", ""],
+      });
+      expect(result).toEqual({ added: 1, exists: 0, failed: 2, full: false });
+      expect(resolve).toHaveBeenCalledTimes(1);
+      expect(await as.query(api.subscriptions.list, {})).toMatchObject([{ title: "First" }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("empty inputs list returns zeroed result", async () => {
     const { as } = await setup();
     const result = await as.action(api.subscriptions.bulkAdd, { inputs: [] });
@@ -130,7 +147,6 @@ describe("bulkAdd", () => {
 
   test("blank lines in the input are skipped silently", async () => {
     const { as } = await setup();
-    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(null, { status: 404 }))));
     const result = await as.action(api.subscriptions.bulkAdd, {
       inputs: ["", "   ", "\t"],
     });
@@ -146,17 +162,8 @@ describe("bulkAdd", () => {
   });
 
   test("deduplicates identical raw inputs before resolving", async () => {
-    const { as } = await setup();
-    let resolveCalls = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        resolveCalls++;
-        const m = /https:\/\/pub-a\.substack\.com\/feed/.exec(url);
-        if (m) return Promise.resolve(rssResponse("pub-a", url));
-        return Promise.resolve(new Response(null, { status: 404 }));
-      }),
-    );
+    const { as, resolve } = await setup();
+    resolve.mockReturnValue(substackFeed("pub-a", "pub-a"));
 
     // Three inputs that are identical after trimming — should resolve only once
     const result = await as.action(api.subscriptions.bulkAdd, {
@@ -167,6 +174,6 @@ describe("bulkAdd", () => {
     // Without dedup, all three would be attempted: the second and third would be
     // caught by seenFeedUrls and counted as exists. With raw dedup, they never run.
     expect(result.exists).toBe(0);
-    expect(resolveCalls).toBe(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
   });
 });

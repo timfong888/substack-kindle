@@ -5,18 +5,12 @@ import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import { action, internalMutation, internalQuery, mutation, query } from "./_generated/server";
-import {
-  candidateFeedUrls,
-  feedTitle,
-  findAlternateFeeds,
-  isPublicHttpUrl,
-  looksLikeFeed,
-} from "./feeds";
 
 export const MAX_SUBSCRIPTIONS = 300;
 export const MAX_BULK_INPUTS = 300;
+// Leave time to persist and return partial results before Convex's action timeout.
+const BULK_DISCOVERY_BUDGET_MS = 8 * 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
-const MAX_BODY_CHARS = 2_000_000;
 const SEARCH_LIMIT = 8;
 /** Substack's public publication search, as used by its own site search. */
 export const SUBSTACK_SEARCH_API = "https://substack.com/api/v1/publication/search";
@@ -97,57 +91,6 @@ export const insert = internalMutation({
   },
 });
 
-const MAX_REDIRECTS = 3;
-
-/**
- * GET a URL, following at most MAX_REDIRECTS redirects by hand so every hop is
- * checked before it is requested (a public feed must not be able to redirect us
- * to an internal address).
- */
-async function fetchText(url: string): Promise<{ finalUrl: string; body: string } | null> {
-  let current = url;
-  try {
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      if (!isPublicHttpUrl(current)) return null;
-      const res = await fetch(current, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: { Accept: "application/rss+xml, application/atom+xml, text/html;q=0.8" },
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get("location");
-        if (!location) return null;
-        current = new URL(location, current).toString();
-        continue;
-      }
-      if (!res.ok) return null;
-      const body = (await res.text()).slice(0, MAX_BODY_CHARS);
-      return { finalUrl: current, body };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/** First candidate that is a real feed (following one HTML page's alternate links). */
-export async function resolveFeed(input: string): Promise<{ feedUrl: string; title: string } | null> {
-  for (const candidate of candidateFeedUrls(input)) {
-    const doc = await fetchText(candidate);
-    if (doc === null) continue;
-    if (looksLikeFeed(doc.body)) {
-      return { feedUrl: doc.finalUrl, title: feedTitle(doc.body) ?? new URL(doc.finalUrl).host };
-    }
-    for (const alternate of findAlternateFeeds(doc.body, doc.finalUrl)) {
-      const feed = await fetchText(alternate);
-      if (feed !== null && looksLikeFeed(feed.body)) {
-        return { feedUrl: feed.finalUrl, title: feedTitle(feed.body) ?? new URL(feed.finalUrl).host };
-      }
-    }
-  }
-  return null;
-}
-
 /** Resolve what the user typed to a feed and save it. */
 export const add = action({
   args: { input: v.string() },
@@ -161,7 +104,7 @@ export const add = action({
     // Fail fast before any network work; insert re-checks the limit atomically.
     if (account.full) return { status: "full", title: "" };
     const { userId } = account;
-    const feed = await resolveFeed(input);
+    const feed = await ctx.runAction(internal.feedFetch.resolve, { input });
     if (feed === null) {
       throw new Error("Couldn't find a feed there. Try the publication's home page URL.");
     }
@@ -206,10 +149,15 @@ export const bulkAdd = action({
     // Also deduplicate resolved feed URLs within this batch so we don't insert twice.
     const seenFeedUrls = new Set<string>();
 
-    for (const trimmed of uniqueInputs) {
+    const deadline = Date.now() + BULK_DISCOVERY_BUDGET_MS;
+    for (const [index, trimmed] of uniqueInputs.entries()) {
+      if (Date.now() >= deadline) {
+        result.failed += uniqueInputs.length - index;
+        break;
+      }
       let feed: { feedUrl: string; title: string } | null = null;
       try {
-        feed = await resolveFeed(trimmed);
+        feed = await ctx.runAction(internal.feedFetch.resolve, { input: trimmed, deadline });
       } catch {
         result.failed++;
         continue;

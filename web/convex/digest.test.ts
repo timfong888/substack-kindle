@@ -114,23 +114,42 @@ describe("targets", () => {
 });
 
 describe("recordDigest", () => {
-  async function record(t: Awaited<ReturnType<typeof setup>>["t"], userId: Id<"users">, digestKey: string) {
+  const first = { digestKey: "digest-1", postKeys: ["https://a.substack.com/p/one"] };
+  const second = {
+    digestKey: "digest-2",
+    postKeys: ["https://a.substack.com/p/café", 'quote" slash\\ tab\t ☕'],
+  };
+  const third = { digestKey: "digest-3", postKeys: ["https://a.substack.com/p/three"] };
+  const remaining = [second, third];
+  const remainingHash = "5169da49c7d864b3a88a48ca9d4b66247c8b22a306a731b61c66341bdc6226d1";
+
+  async function beginArgs(userId: Id<"users">) {
     const issuedAt = Date.now();
-    await t.mutation(api.digest.recordDigest, {
+    return {
+      userId,
+      ...first,
+      remaining,
+      issuedAt,
+      signature: await hmacHex(SECRET, `begin-digest:${userId}:${first.digestKey}:${issuedAt}:${remainingHash}`),
+    };
+  }
+
+  async function recordArgs(userId: Id<"users">, { digestKey, postKeys }: typeof first) {
+    const issuedAt = Date.now();
+    return {
       userId,
       digestKey,
-      posts: [
-        { key: "https://a.substack.com/p/one", url: "https://a.substack.com/p/one", title: "One", publication: "A", hash: "h1" },
-      ],
+      posts: postKeys.map((key) => ({ key, title: key, publication: "A", hash: "h1" })),
       issuedAt,
       signature: await hmacHex(SECRET, `record-digest:${userId}:${digestKey}:${issuedAt}`),
-    });
+    };
   }
 
   test("stores post → revision → delivery, clears the request, and dedups next time", async () => {
     const { t, userId } = await setup({ digestRequestedAt: Date.now() });
-    await record(t, userId, "digest-1");
-    await record(t, userId, "digest-1"); // retried after a crash: no duplicates
+    const args = await recordArgs(userId, first);
+    await t.mutation(api.digest.recordDigest, args);
+    await t.mutation(api.digest.recordDigest, args); // retried after a crash: no duplicates
 
     const counts = await t.run(async (ctx) => ({
       posts: (await ctx.db.query("posts").collect()).length,
@@ -145,6 +164,62 @@ describe("recordDigest", () => {
     await t.run(async (ctx) => ctx.db.patch(userId, { digestRequestedAt: Date.now() }));
     const [row] = await t.query(api.digest.targets, await signedTargets());
     expect(row.deliveredKeys).toEqual(["https://a.substack.com/p/one"]);
+  });
+
+  test.each([true, false])("keeps a stopped multipart send due (requested: %s)", async (requested) => {
+    const digestRequestedAt = requested ? Date.now() : undefined;
+    const lastDigestAt = Date.now() + 60_000; // not due by schedule
+    const { t, userId } = await setup({ lastDigestAt, digestRequestedAt });
+    await t.mutation(api.digest.beginDigest, await beginArgs(userId));
+
+    // A crash before the first record still leaves the entire plan available.
+    const [started] = await t.query(api.digest.targets, await signedTargets());
+    expect(started.pendingDigest).toEqual({ ...first, remaining });
+
+    const firstArgs = await recordArgs(userId, first);
+    await t.mutation(api.digest.recordDigest, firstArgs);
+
+    // The second send failed or never started. The next pass sees its exact
+    // pending identity together with the earlier chunk's committed deliveries.
+    const [interrupted] = await t.query(api.digest.targets, await signedTargets());
+    expect(interrupted).toMatchObject({
+      pendingDigest: { ...second, remaining: [third] },
+      deliveredKeys: first.postKeys,
+      lastDigestAt,
+    });
+    expect((await t.run((ctx) => ctx.db.get(userId)))?.digestRequestedAt).toBe(digestRequestedAt);
+
+    await t.mutation(api.digest.recordDigest, await recordArgs(userId, second));
+    await t.mutation(api.digest.recordDigest, firstArgs); // delayed retry of the first record
+    const [resumed] = await t.query(api.digest.targets, await signedTargets());
+    expect(resumed.pendingDigest).toEqual(third);
+    expect(resumed.deliveredKeys.sort()).toEqual([...first.postKeys, ...second.postKeys].sort());
+
+    const finalArgs = await recordArgs(userId, third);
+    await t.mutation(api.digest.recordDigest, finalArgs);
+    expect(await t.query(api.digest.targets, await signedTargets())).toEqual([]);
+    const completed = await t.run((ctx) => ctx.db.get(userId));
+    expect(completed?.lastDigestAt).toBeGreaterThanOrEqual(finalArgs.issuedAt);
+    expect(completed?.pendingDigest).toBeUndefined();
+    expect(completed?.digestRequestedAt).toBeUndefined();
+  });
+
+  test("binds the ordered remaining digest keys and post keys to the begin signature", async () => {
+    const { t, userId } = await setup({ lastDigestAt: Date.now() });
+    const args = await beginArgs(userId);
+    for (const changed of [
+      [],
+      [third, second],
+      [{ ...second, digestKey: "changed" }, third],
+      [{ ...second, postKeys: [...second.postKeys].reverse() }, third],
+    ]) {
+      await expect(t.mutation(api.digest.beginDigest, { ...args, remaining: changed }))
+        .rejects.toThrow(/Unauthorized/);
+    }
+    expect(await t.query(api.digest.targets, await signedTargets())).toEqual([]);
+    await t.mutation(api.digest.beginDigest, args);
+    const [row] = await t.query(api.digest.targets, await signedTargets());
+    expect(row.pendingDigest).toEqual({ ...first, remaining });
   });
 
   test("rejects a signature made for another user", async () => {

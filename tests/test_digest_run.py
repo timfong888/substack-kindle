@@ -8,11 +8,16 @@ Every collaborator is injected; fixtures use example.com feeds.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import asyncio
+import random
+import zipfile
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from io import BytesIO
 
 import pytest
 
+from substack_kindle import digest_run
 from substack_kindle.digest_run import (
     MAX_FEED_BYTES,
     AlreadySent,
@@ -318,10 +323,8 @@ def test_feed_failures_never_log_the_url_or_error_text(capsys):
         convex=convex, secret=SECRET, http_get=get, send=FakeSender(), now=NOW, clock=lambda: NOW
     )
     err = capsys.readouterr()
-    # The hostname IS logged (so operators can triage), but the query string (which
-    # may carry a private token) and the exception message (which echoes the full URL)
-    # must never appear.
-    assert "b.example.com" in err.err
+    assert "RuntimeError" in err.err
+    assert "b.example.com" not in err.err + err.out
     assert "private-value" not in err.err + err.out
     assert "?token" not in err.err + err.out
 
@@ -451,40 +454,43 @@ FEED_TWO_FRESH = b"""<?xml version="1.0" encoding="UTF-8"?>
 def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests():
     """When multiple posts together exceed the message cap but each half fits, the
     runner sends them as two independent valid EPUBs (not byte fragments), each with
-    its own beginDigest / send / recordDigest cycle, and marks only successfully-sent
-    posts as delivered.
+    its own delivery record, and checkpoints the entire sequence before any send.
     """
     from datetime import timedelta
 
     from substack_kindle.digest_run import _epub_to_send, _post_chunk_key
     from substack_kindle.rss_fetch import fetch_posts
-    from substack_kindle.size_budget import base64_encoded_size
+    from substack_kindle.size_budget import ZIP_CONTENT_TYPE, _zip_bytes, base64_encoded_size
 
+    # Independent bodies keep the joint book larger even after ZIP compression.
+    rng = random.Random(77)
+    feed = FEED_TWO_FRESH.replace(b"Body one.", rng.randbytes(8192).hex().encode()).replace(
+        b"Body two.", rng.randbytes(8192).hex().encode()
+    )
     posts = fetch_posts(
-        lambda url: FEED_TWO_FRESH,
+        lambda url: feed,
         feed_urls=["https://a.example.com/feed"],
         window_start=NOW - timedelta(days=7),
         window_end=NOW,
     )
     assert len(posts) == 2, "setup: need exactly two fresh posts"
 
-    # Use _epub_to_send with a generous cap to get the actual bytes (cover included)
-    _large_cap = 100 * 1024 * 1024
-    bytes_one, _, _ = _epub_to_send(posts[:1], _post_chunk_key("user1", posts[:1]), NOW, _large_cap)
-    bytes_two, _, _ = _epub_to_send(posts, _post_chunk_key("user1", posts), NOW, _large_cap)
-    cap_one = base64_encoded_size(len(bytes_one))
-    cap_two = base64_encoded_size(len(bytes_two))
-    assert cap_one < cap_two, "setup: two-post EPUB must be larger than single-post"
+    def smallest_encoded_size(chunk):
+        key = _post_chunk_key("user1", chunk)
+        epub, filename, _ = _epub_to_send(chunk, key, NOW, 100 * 1024 * 1024)
+        return base64_encoded_size(min(len(epub), len(_zip_bytes(epub, filename))))
 
-    # Cap that fits one post but not both
-    cap = (cap_one + cap_two) // 2
+    single_size = max(smallest_encoded_size([p]) for p in posts)
+    joint_size = smallest_encoded_size(posts)
+    cap = (single_size + joint_size) // 2
+    assert single_size < cap < joint_size
 
     convex = FakeConvex([_target(feedUrls=["https://a.example.com/feed"], deliveredKeys=[])])
     send = FakeSender()
     summary = run_digests(
         convex=convex,
         secret=SECRET,
-        http_get=lambda url: FEED_TWO_FRESH,
+        http_get=lambda url: feed,
         send=send,
         now=NOW,
         clock=lambda: NOW,
@@ -495,18 +501,72 @@ def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests(
     # Two valid EPUBs sent — not byte-fragment filenames
     assert len(send.calls) == 2
     for call in send.calls:
-        assert call["epub_bytes"][:2] == b"PK"  # valid EPUB/ZIP
-        assert "001of" not in call.get("filename", "")
-    # Independent begin+record per chunk
+        payload = call["epub_bytes"]
+        assert base64_encoded_size(len(payload)) <= cap
+        if call["content_type"] == ZIP_CONTENT_TYPE:
+            assert call["filename"].endswith(".epub.zip")
+            with zipfile.ZipFile(BytesIO(payload)) as archive:
+                payload = archive.read(call["filename"].removesuffix(".zip"))
+        else:
+            assert call["filename"].endswith(".epub")
+        with zipfile.ZipFile(BytesIO(payload)) as archive:
+            assert archive.read("mimetype") == b"application/epub+zip"
     begins = [m for m in convex.mutations if m[0] == "digest:beginDigest"]
     records = [m for m in convex.mutations if m[0] == "digest:recordDigest"]
-    assert len(begins) == 2 and len(records) == 2
+    assert len(begins) == 1 and len(records) == 2
+    assert begins[0][1]["digestKey"] == send.calls[0]["idempotency_key"]
+    assert begins[0][1]["remaining"] == [
+        {
+            "digestKey": send.calls[1]["idempotency_key"],
+            "postKeys": ["https://a.example.com/p/post-one"],
+        }
+    ]
     # Every post recorded exactly once across both chunks
     recorded_keys = {p["key"] for r in records for p in r[1]["posts"]}
     assert recorded_keys == {
         "https://a.example.com/p/post-one",
         "https://a.example.com/p/post-two",
     }
+
+
+def test_pending_multipart_replays_each_saved_chunk_before_considering_new_posts():
+    keys = ["https://a.example.com/p/post-two", "https://a.example.com/p/post-one"]
+    pending = {
+        "digestKey": "saved-first",
+        "postKeys": keys[:1],
+        "remaining": [{"digestKey": "saved-second", "postKeys": keys[1:]}],
+    }
+    convex = FakeConvex([_target(pendingDigest=pending)])
+    send = FakeSender()
+
+    summary = run_digests(
+        convex=convex,
+        secret=SECRET,
+        http_get=lambda url: FEED_TWO_FRESH,
+        send=send,
+        now=NOW,
+    )
+
+    assert summary.sent == 1 and summary.failed == 0
+    assert [call["idempotency_key"] for call in send.calls] == ["saved-first", "saved-second"]
+    assert [(path, [p["key"] for p in args["posts"]]) for path, args in convex.mutations] == [
+        ("digest:recordDigest", keys[:1]),
+        ("digest:recordDigest", keys[1:]),
+    ]
+
+
+def test_incomplete_pending_chunk_is_not_resent_or_recorded():
+    pending = {
+        "digestKey": "saved",
+        "postKeys": ["https://a.example.com/p/fresh", "missing-post"],
+    }
+    convex = FakeConvex([_target(pendingDigest=pending)])
+    send = FakeSender()
+
+    summary = _run(convex, send)
+
+    assert summary.failed == 1
+    assert send.calls == convex.mutations == []
 
 
 # ---------------------------------------------------------------- byte cap (finding #5)
@@ -518,8 +578,8 @@ _PUBLIC_RESOLVE = lambda host: ["93.184.216.34"]  # noqa: E731  — stub for SSR
 def _stream_resp(body: bytes):
     """Return a context-manager callable that yields a fake streaming response."""
 
-    @contextmanager
-    def _open_stream(url, *, timeout, follow_redirects):
+    @asynccontextmanager
+    async def _open_stream(url, *, timeout, follow_redirects):
         class _Resp:
             status_code = 200
             headers = {}
@@ -527,7 +587,7 @@ def _stream_resp(body: bytes):
             def raise_for_status(self):
                 pass
 
-            def iter_bytes(self):
+            async def aiter_bytes(self):
                 yield body
 
         yield _Resp()
@@ -541,8 +601,8 @@ def test_safe_http_get_aborts_feed_mid_stream_not_after_full_buffer():
     is buffered.  A third chunk of 1 MiB must never be consumed."""
     third_chunk_requested = False
 
-    @contextmanager
-    def _oversized_chunked_stream(url, *, timeout, follow_redirects):
+    @asynccontextmanager
+    async def _oversized_chunked_stream(url, *, timeout, follow_redirects):
         nonlocal third_chunk_requested
 
         class _Resp:
@@ -552,7 +612,7 @@ def test_safe_http_get_aborts_feed_mid_stream_not_after_full_buffer():
             def raise_for_status(self):
                 pass
 
-            def iter_bytes(self):
+            async def aiter_bytes(self):
                 yield b"x" * MAX_FEED_BYTES  # chunk 1 — at the cap
                 yield b"x"  # chunk 2 — one byte over; must trigger abort here
                 nonlocal third_chunk_requested
@@ -562,10 +622,12 @@ def test_safe_http_get_aborts_feed_mid_stream_not_after_full_buffer():
         yield _Resp()
 
     with pytest.raises(UnsafeUrlError, match="size cap"):
-        safe_http_get(
-            "https://feeds.example.com/rss",
-            open_stream=_oversized_chunked_stream,
-            resolve=_PUBLIC_RESOLVE,
+        asyncio.run(
+            safe_http_get(
+                "https://feeds.example.com/rss",
+                open_stream=_oversized_chunked_stream,
+                resolve=_PUBLIC_RESOLVE,
+            )
         )
 
     assert not third_chunk_requested, "streaming must abort before the third chunk"
@@ -574,21 +636,75 @@ def test_safe_http_get_aborts_feed_mid_stream_not_after_full_buffer():
 def test_safe_http_get_rejects_a_response_exceeding_the_byte_cap():
     """A feed response larger than MAX_FEED_BYTES must raise UnsafeUrlError."""
     with pytest.raises(UnsafeUrlError, match="size cap"):
-        safe_http_get(
-            "https://feeds.example.com/rss",
-            open_stream=_stream_resp(b"x" * (MAX_FEED_BYTES + 1)),
-            resolve=_PUBLIC_RESOLVE,
+        asyncio.run(
+            safe_http_get(
+                "https://feeds.example.com/rss",
+                open_stream=_stream_resp(b"x" * (MAX_FEED_BYTES + 1)),
+                resolve=_PUBLIC_RESOLVE,
+            )
         )
 
 
 def test_safe_http_get_accepts_a_response_exactly_at_the_byte_cap():
     """A response exactly at the cap is allowed (boundary condition)."""
-    result = safe_http_get(
-        "https://feeds.example.com/rss",
-        open_stream=_stream_resp(b"x" * MAX_FEED_BYTES),
-        resolve=_PUBLIC_RESOLVE,
+    result = asyncio.run(
+        safe_http_get(
+            "https://feeds.example.com/rss",
+            open_stream=_stream_resp(b"x" * MAX_FEED_BYTES),
+            resolve=_PUBLIC_RESOLVE,
+        )
     )
     assert len(result) == MAX_FEED_BYTES
+
+
+def test_safe_http_get_cancels_a_stalled_stream_and_closes_it(monkeypatch):
+    monkeypatch.setattr(digest_run, "_FEED_TIMEOUT", 0.25)
+    closed = False
+
+    @asynccontextmanager
+    async def stream(url, **kwargs):
+        class Response:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_bytes(self):
+                yield b"x"
+                await asyncio.Event().wait()
+
+        try:
+            yield Response()
+        finally:
+            nonlocal closed
+            closed = True
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            safe_http_get(
+                "https://feeds.example.com/rss", open_stream=stream, resolve=_PUBLIC_RESOLVE
+            )
+        )
+    assert closed
+
+
+def test_feed_budget_exhaustion_does_not_send_partial_digest_or_block_next_user(monkeypatch):
+    ticks = iter([0, 1, 60, 60, 61])
+    monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
+    convex = FakeConvex(
+        [
+            _target(feedUrls=["https://a.example.com/feed", "https://slow.example.com/feed"]),
+            _target(userId="user2"),
+        ]
+    )
+    send = FakeSender()
+
+    summary = run_digests(
+        convex=convex, secret=SECRET, http_get=lambda url: FEED_A, send=send, now=NOW
+    )
+
+    assert (summary.failed, summary.sent) == (1, 1)
+    assert [args["userId"] for _, args in convex.mutations] == ["user2", "user2"]
 
 
 # ---------------------------------------------------------------- content type (finding #7)
