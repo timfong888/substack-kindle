@@ -13,6 +13,7 @@ import base64
 import pytest
 
 from substack_kindle.resend import RESEND_EMAILS_URL, ResendError, send_epub
+from substack_kindle.size_budget import ZIP_CONTENT_TYPE
 
 EPUB = b"PK\x03\x04 epub bytes"
 
@@ -167,3 +168,14 @@ def test_api_key_never_appears_in_error_text():
     with pytest.raises(ResendError) as exc:
         _send(http)
     assert "re_TEST_KEY" not in str(exc.value)
+
+
+def test_explicit_content_type_is_used_in_attachment():
+    """When plan_send compresses to ZIP the caller passes ZIP_CONTENT_TYPE; it must
+    appear in the attachment, not the EPUB default."""
+    http = FakeHttp(_ok())
+    _send(http, content_type=ZIP_CONTENT_TYPE, filename="digest.epub.zip")
+    _url, payload, _headers = http.calls[0]
+    [attachment] = payload["attachments"]
+    assert attachment["content_type"] == ZIP_CONTENT_TYPE
+    assert attachment["filename"] == "digest.epub.zip"
