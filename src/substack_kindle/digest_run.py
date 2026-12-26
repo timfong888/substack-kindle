@@ -278,12 +278,21 @@ def _build_post_chunks(
 
 
 def _rebuild_pending(
-    pending: dict[str, Any], posts: list[Any], now: datetime, max_message_bytes: int
+    pending: dict[str, Any],
+    posts: list[Any],
+    now: datetime,
+    max_message_bytes: int,
+    *,
+    read_truncated: bool,
 ) -> Iterator[PostChunk]:
     by_key = {post.guid: post for post in posts}
     for chunk in (pending, *pending.get("remaining", [])):
         key = chunk["digestKey"]
-        chunk_posts = [by_key[post_key] for post_key in chunk["postKeys"] if post_key in by_key]
+        post_keys = chunk["postKeys"]
+        chunk_posts = [by_key[post_key] for post_key in post_keys if post_key in by_key]
+        if read_truncated and len(chunk_posts) != len(post_keys):
+            # An unchecked post may have been in an accepted send under this key.
+            raise FeedsUnavailable("pending chunk has posts in an unchecked feed slice")
         attachment = (
             _epub_to_send(chunk_posts, key, now, max_message_bytes) if chunk_posts else None
         )
@@ -302,8 +311,8 @@ def _cover(posts: list[Any], now: datetime, publications: int) -> bytes | None:
             publication_count=publications,
             minutes=max(1, round(words / WORDS_PER_MINUTE)),
         )
-    except Exception as exc:
-        print(f"digest: cover skipped: {type(exc).__name__}", file=sys.stderr)
+    except Exception:
+        print("digest: 1 cover skipped", file=sys.stderr)
         return None
 
 
@@ -317,8 +326,8 @@ def _readable_feeds(
         try:
             body = http_get(url)
             parse_feed(body)
-        except Exception as exc:
-            print(f"digest: 1 feed skipped: {type(exc).__name__}", file=sys.stderr)
+        except Exception:
+            print("digest: 1 feed skipped", file=sys.stderr)
         else:
             good[url] = body
         if monotonic() >= deadline and index + 1 < len(urls):
@@ -368,8 +377,9 @@ def _digest_one(
         if feeds else []
     )
     if pending:
-        # Unchecked feeds remain eligible for the next pass if replay hits the budget.
-        chunks = _rebuild_pending(pending, posts, now, max_message_bytes)
+        chunks = _rebuild_pending(
+            pending, posts, now, max_message_bytes, read_truncated=resume_after is not None
+        )
     else:
         fresh = []
         for post in posts:
@@ -424,10 +434,7 @@ def _digest_one(
             ],
             "issuedAt": float(issued),
         }
-        message = f"record-digest:{user_id}:{digest_key}:{issued}"
-        args["signature"] = sign(
-            secret, _with_resume(message, args, resume_after if pending else None)
-        )
+        args["signature"] = sign(secret, f"record-digest:{user_id}:{digest_key}:{issued}")
         convex.mutation("digest:recordDigest", args)
 
     sent = False
@@ -480,12 +487,9 @@ def run_digests(
                 clock=clock,
                 max_message_bytes=max_message_bytes,
             )
-        except Exception as exc:  # one user must not stop the rest
+        except Exception:  # one user must not stop the rest
             summary.failed += 1
-            print(
-                f"digest: user {target.get('userId')} failed: {type(exc).__name__}",
-                file=sys.stderr,
-            )
+            print(f"digest: user {target['userId']} failed", file=sys.stderr)
             continue
         if outcome == "sent":
             summary.sent += 1
@@ -496,9 +500,9 @@ def run_digests(
 
 def main(env: Mapping[str, str] | None = None) -> int:
     env = env if env is not None else os.environ
-    missing = [k for k in REQUIRED_ENV if not env.get(k)]
+    missing = sum(not env.get(k) for k in REQUIRED_ENV)
     if missing:
-        print(f"digest: missing env: {', '.join(missing)}", file=sys.stderr)
+        print(f"digest: {missing} required environment variables missing", file=sys.stderr)
         return 2
     import httpx
 

@@ -323,10 +323,8 @@ def test_feed_failures_never_log_the_url_or_error_text(capsys):
         convex=convex, secret=SECRET, http_get=get, send=FakeSender(), now=NOW, clock=lambda: NOW
     )
     err = capsys.readouterr()
-    assert "RuntimeError" in err.err
-    assert "b.example.com" not in err.err + err.out
-    assert "private-value" not in err.err + err.out
-    assert "?token" not in err.err + err.out
+    assert err.err == "digest: 1 feed skipped\n"
+    assert err.out == ""
 
 
 def test_signatures_use_the_time_of_each_call_not_the_batch_start():
@@ -720,21 +718,46 @@ def test_feed_budget_keeps_last_success_and_resumes_unchecked_feeds_next_run(mon
     assert len(send.calls) == 2
 
 
-def test_budget_cut_during_replay_leaves_unchecked_feeds_eligible(monkeypatch):
+def test_budget_cut_cannot_retire_an_already_sent_chunk_with_unchecked_posts(monkeypatch):
     a, b = ("https://a.example.com/feed", "https://b.example.com/feed")
-    ticks = iter([0, 60])
+    ticks = iter([0, 60, 0, 1, 2])
     monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
     pending = {
         "digestKey": "saved",
-        "postKeys": ["https://a.example.com/p/fresh", "https://b.example.com/p/unread"],
+        "postKeys": ["https://a.example.com/p/fresh", "https://b.example.com/p/fresh"],
     }
     convex = FakeConvex([_target(feedUrls=[a, b], pendingDigest=pending)])
+    feeds = {a: FEED_A, b: FEED_A.replace(b"a.example.com", b"b.example.com")}
+    send_keys = []
+
+    def already_accepted(**kwargs):
+        send_keys.append(kwargs["idempotency_key"])
+        raise AlreadySent()
+
+    assert _run(convex, already_accepted, feeds).failed == 1
+    assert send_keys == []
+    assert convex.mutations == []
+
+    assert _run(convex, already_accepted, feeds).sent == 1
+    assert send_keys == ["saved"]
+    [(path, args)] = convex.mutations
+    assert path == "digest:recordDigest"
+    assert "resumeAfter" not in args
+    assert [p["key"] for p in args["posts"]] == pending["postKeys"]
+
+
+def test_budget_cut_allows_complete_pending_chunk_to_be_recorded(monkeypatch):
+    a, b = ("https://a.example.com/feed", "https://b.example.com/feed")
+    ticks = iter([0, 60])
+    monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
+    pending = {"digestKey": "saved", "postKeys": ["https://a.example.com/p/fresh"]}
+    convex = FakeConvex([_target(feedUrls=[a, b], pendingDigest=pending, feedResumeAfter=None)])
     send = FakeSender()
 
     assert _run(convex, send).sent == 1
     [(path, args)] = convex.mutations
-    assert (path, args["digestKey"], args["resumeAfter"]) == ("digest:recordDigest", "saved", a)
-    assert [p["key"] for p in args["posts"]] == ["https://a.example.com/p/fresh"]
+    assert (path, args["digestKey"]) == ("digest:recordDigest", "saved")
+    assert [p["key"] for p in args["posts"]] == pending["postKeys"]
 
 
 # ---------------------------------------------------------------- content type (finding #7)

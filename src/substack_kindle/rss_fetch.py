@@ -126,13 +126,8 @@ def fetch_posts(
         # isolate the failure to this feed and keep processing the rest.
         try:
             items = parse_feed(http_get(url))
-        except Exception as exc:
-            # Do not print the URL or exception text: feed URLs are user-supplied
-            # and may contain tokens; exception text may echo them back.
-            print(
-                f"substack_kindle.rss_fetch: skipping 1 feed: {type(exc).__name__}",
-                file=sys.stderr,
-            )
+        except Exception:
+            print("substack_kindle.rss_fetch: skipping 1 feed", file=sys.stderr)
             continue
         for item in items:
             if not (window_start <= item.published <= window_end):

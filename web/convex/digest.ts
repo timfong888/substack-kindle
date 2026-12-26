@@ -128,13 +128,11 @@ export const recordDigest = mutation({
         hash: v.string(),
       }),
     ),
-    resumeAfter: v.optional(v.string()),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, digestKey, posts, resumeAfter, issuedAt, signature }) => {
-    const message = await withResume(`record-digest:${userId}:${digestKey}:${issuedAt}`, resumeAfter);
-    await assertSigned(message, issuedAt, signature);
+  handler: async (ctx, { userId, digestKey, posts, issuedAt, signature }) => {
+    await assertSigned(`record-digest:${userId}:${digestKey}:${issuedAt}`, issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
     const pending = user.pendingDigest;
@@ -187,7 +185,7 @@ export const recordDigest = mutation({
       });
       return;
     }
-    await ctx.db.patch(userId, finishPass(resumeAfter ?? pending?.resumeAfter, now));
+    await ctx.db.patch(userId, finishPass(pending?.resumeAfter, now));
   },
 });
 
