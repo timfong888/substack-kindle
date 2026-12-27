@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
+import { v } from "convex/values";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
@@ -99,7 +100,7 @@ describe("newsletter text", () => {
 
   test("a failed save leaves no file behind", async () => {
     const save = internalMutation({
-      args: {},
+      args: { hash: v.string(), storageId: v.id("_storage") },
       handler: async () => {
         throw new Error("row write failed");
       },
@@ -112,7 +113,7 @@ describe("newsletter text", () => {
 
     await expect(
       t.action(internal.newsletterText.store, { markdown: MARKDOWN }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("row write failed");
     expect(await files(t)).toEqual([]);
     expect(await rows(t)).toEqual([]);
   });
