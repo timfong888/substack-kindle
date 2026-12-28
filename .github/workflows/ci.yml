@@ -80,8 +80,14 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: pip install -e . --group dev
-      - run: npm ci
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+      - name: Install
+        run: |
+          uv sync --locked --no-build
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: npm ci --ignore-scripts
         working-directory: web
       - name: Story verification
         run: bash scripts/run-verifications.sh .
