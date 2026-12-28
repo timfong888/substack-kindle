@@ -9,7 +9,12 @@ export const postRef = v.object({
   publication: v.string(),
   published: v.number(),
 });
-export const digestChunk = v.object({ digestKey: v.string(), posts: v.array(postRef) });
+// `note` is the digest's completeness line, kept so a replay shows the same one.
+export const digestChunk = v.object({
+  digestKey: v.string(),
+  posts: v.array(postRef),
+  note: v.optional(v.string()),
+});
 
 export default defineSchema({
   users: defineTable({

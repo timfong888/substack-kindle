@@ -413,7 +413,7 @@ def test_texts_are_stored_before_the_digest_is_begun_and_the_refs_are_signed():
     # Same vector as web/convex/digest.test.ts.
     ref = {"key": "k", "hash": "h1", "title": 'café "☕"\u2028', "publication": "A"}
     chunk = {"digestKey": "d", "posts": [{**ref, "published": 1798374600123.0}]}
-    vector = "847f1a2e80b123d0ee5c63187d0213e56bcddf179bb47740dbee28c47f5dabba"
+    vector = "223f7c12dd7be7e8e1b742a4e43ffaa7ae2a5c9fb887a92236f3239cba059c2f"
     assert digest_run._chunks_hash([chunk]) == vector
 
 
@@ -759,3 +759,70 @@ def test_send_receives_content_type_from_plan_send():
     call = send.calls[0]
     assert "content_type" in call, "send must receive a content_type kwarg"
     assert call["content_type"] == EPUB_CONTENT_TYPE
+
+
+# ---------------------------------------------------------------- completeness line (SK-13)
+
+
+def _feed(*posts):
+    items = "".join(
+        f"<item><title>{guid}</title><guid>{guid}</guid><pubDate>{date}</pubDate>"
+        f"<description>Body {guid}.</description></item>"
+        for guid, date in posts
+    )
+    return f'<rss version="2.0"><channel><title>A</title>{items}</channel></rss>'.encode()
+
+
+def _front_page(call):
+    with zipfile.ZipFile(BytesIO(call["epub_bytes"])) as book:
+        return book.read("EPUB/frontmatter.xhtml").decode()
+
+
+def test_line_counts_a_duplicate_once_and_a_paid_preview_as_a_post():
+    feed = _feed(
+        ("free", "Mon, 16 Nov 2026 01:00:00 GMT"),
+        ("free", "Mon, 16 Nov 2026 01:00:00 GMT"),
+        ("paid-preview", "Mon, 16 Nov 2026 02:00:00 GMT"),
+    )
+    convex, send = FakeConvex([_target(deliveredKeys=[])]), FakeSender()
+    _run(convex, send, {"https://a.example.com/feed": feed})
+
+    line = "2 new since your last digest, 2 included"
+    assert line in _front_page(send.calls[0])
+    assert convex.mutations[0][1]["note"] == line
+
+
+def test_line_names_a_failed_feed_by_host_and_keeps_its_token_out(capsys):
+    broken = "https://b.example.com/feed?token=private-value"
+    convex = FakeConvex([_target(feedUrls=["https://a.example.com/feed", broken])])
+    send = FakeSender()
+    _run(convex, send, {"https://a.example.com/feed": FEED_A, broken: b"<html>"})
+
+    page = _front_page(send.calls[0])
+    assert "Could not read: b.example.com" in page and "private-value" not in page
+    assert "b.example.com" not in capsys.readouterr().err
+
+
+def test_posts_beyond_the_cap_wait_and_go_next_time_in_order():
+    feed = _feed(*[(f"p{i:02}", f"Mon, 16 Nov 2026 00:{i:02}:00 GMT") for i in range(30)])
+    feeds = {"https://a.example.com/feed": feed}
+    convex, send = FakeConvex([_target(deliveredKeys=[])]), FakeSender()
+    _run(convex, send, feeds)
+
+    first = [ref["key"] for ref in convex.mutations[0][1]["posts"]]
+    assert first == [f"p{i:02}" for i in range(25)]
+    assert "30 new since your last digest, 25 included, 5 waiting" in _front_page(send.calls[0])
+
+    convex.targets, convex.mutations = [_target(deliveredKeys=first)], []
+    _run(convex, send, feeds)
+    assert [r["key"] for r in convex.mutations[0][1]["posts"]] == [f"p{i}" for i in range(25, 30)]
+
+
+def test_a_replayed_digest_shows_the_line_it_was_begun_with():
+    convex, send = FakeConvex([]), FakeSender()
+    note = "7 new since your last digest, 1 included, 6 waiting"
+    pending = {"digestKey": "saved", "posts": [convex.stored("kept")], "note": note}
+    convex.targets = [_target(pendingDigest=pending)]
+    _run(convex, send, NO_FEEDS)
+
+    assert note in _front_page(send.calls[0])

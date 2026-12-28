@@ -172,32 +172,34 @@ export const recordDigest = mutation({
  * Remember the first chunk and all subsequent chunks before sending any of them.
  * Signature message: `begin-digest:<userId>:<digestKey>:<issuedAt>:<hash>`, where
  * hash is SHA-256 hex of the compact JSON array, over every chunk, of
- * `[digestKey, [[key, hash, title, publication, published], …]]` as UTF-8.
+ * `[digestKey, [[key, hash, title, publication, published], …], note or ""]` as UTF-8.
  */
 export const beginDigest = mutation({
   args: {
     userId: v.id("users"),
     digestKey: v.string(),
     posts: v.array(postRef),
+    note: v.optional(v.string()),
     remaining: v.optional(v.array(digestChunk)),
     resumeAfter: v.optional(v.string()),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, digestKey, posts, remaining, resumeAfter, issuedAt, signature }) => {
+  handler: async (ctx, { userId, issuedAt, signature, remaining, resumeAfter, ...first }) => {
     const chunks = JSON.stringify(
-      [{ digestKey, posts }, ...(remaining ?? [])].map((chunk) => [
+      [first, ...(remaining ?? [])].map((chunk) => [
         chunk.digestKey,
         chunk.posts.map((p) => [p.key, p.hash, p.title, p.publication, p.published]),
+        chunk.note ?? "",
       ]),
     );
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chunks));
-    const message = `begin-digest:${userId}:${digestKey}:${issuedAt}:${hex(hash)}`;
+    const message = `begin-digest:${userId}:${first.digestKey}:${issuedAt}:${hex(hash)}`;
     await assertSigned(await withResume(message, resumeAfter), issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
     await ctx.db.patch(userId, {
-      pendingDigest: { digestKey, posts, remaining: remaining?.length ? remaining : undefined, resumeAfter },
+      pendingDigest: { ...first, remaining: remaining?.length ? remaining : undefined, resumeAfter },
     });
   },
 });

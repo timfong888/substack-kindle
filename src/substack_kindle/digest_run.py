@@ -226,6 +226,7 @@ def _epub_to_send(
     digest_key: str,
     now: datetime,
     max_message_bytes: int,
+    note: str | None = None,
 ) -> tuple[bytes, str, str]:
     """Build an EPUB for posts and apply ZIP compression if it helps.
 
@@ -238,7 +239,7 @@ def _epub_to_send(
         [p.to_section() for p in posts],
         book_title=title,
         identifier=f"urn:digest:{digest_key}",
-        subtitle=f"{len(posts)} posts from {publications} publications",
+        subtitle=note or f"{len(posts)} posts from {publications} publications",
         cover_image=_cover(posts, now, publications),
     )
     plan = plan_send(
@@ -261,6 +262,7 @@ def _build_post_chunks(
     user_id: str,
     now: datetime,
     max_message_bytes: int,
+    note: str,
 ) -> list[PostChunk]:
     """Split posts at post boundaries until each EPUB fits within max_message_bytes.
 
@@ -271,13 +273,14 @@ def _build_post_chunks(
         return []
     digest_key = _post_chunk_key(user_id, posts)
     try:
-        return [(digest_key, posts, _epub_to_send(posts, digest_key, now, max_message_bytes))]
+        attachment = _epub_to_send(posts, digest_key, now, max_message_bytes, note)
+        return [(digest_key, posts, attachment)]
     except DigestTooLarge:
         if len(posts) == 1:
             raise
         mid = len(posts) // 2
-        left = _build_post_chunks(posts[:mid], user_id, now, max_message_bytes)
-        right = _build_post_chunks(posts[mid:], user_id, now, max_message_bytes)
+        left = _build_post_chunks(posts[:mid], user_id, now, max_message_bytes, note)
+        right = _build_post_chunks(posts[mid:], user_id, now, max_message_bytes, note)
         return left + right
 
 
@@ -291,8 +294,9 @@ def _rebuild_pending(
         key = chunk["digestKey"]
         # Missing text is permanent: an empty chunk is recorded, which retires it.
         chunk_posts = load(chunk["posts"]) or []
+        note = chunk.get("note")
         attachment = (
-            _epub_to_send(chunk_posts, key, now, max_message_bytes) if chunk_posts else None
+            _epub_to_send(chunk_posts, key, now, max_message_bytes, note) if chunk_posts else None
         )
         # Preserve the original key: Resend may have accepted an earlier attempt.
         yield key, chunk_posts, attachment
@@ -333,13 +337,25 @@ def _readable_feeds(
     return good, None
 
 
+def _completeness_line(arrived: int, unread: list[str]) -> str:
+    """What the reader checks the digest against. Feeds are named by host only:
+    a feed URL may carry a private token."""
+    line = f"{arrived} new since your last digest, {min(arrived, MAX_POSTS)} included"
+    if arrived > MAX_POSTS:
+        line += f", {arrived - MAX_POSTS} waiting"
+    if unread:
+        hosts = sorted({urlsplit(url).hostname or "?" for url in unread})
+        line += f". Could not read: {', '.join(hosts)}"
+    return line
+
+
 def _chunks_hash(chunks: list[dict[str, Any]]) -> str:
     """The hash ``beginDigest`` signs; ``int`` because JavaScript writes no ``.0``."""
     rows = [
         [c["digestKey"], [
             [r["key"], r["hash"], r["title"], r["publication"], int(r["published"])]
             for r in c["posts"]
-        ]]
+        ], c.get("note", "")]
         for c in chunks
     ]
     encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
@@ -405,11 +421,17 @@ def _digest_one(
             convex.mutation("digest:markNoDigest", args)
             return "empty"
 
-        fresh = sorted(fresh, key=lambda p: p.published)[-MAX_POSTS:]
-        plan = _build_post_chunks(fresh, user_id, now, max_message_bytes)
+        # Unchecked feeds (past the time budget) are not unread: a later pass reads them.
+        unread = [u for u in urls if u not in feeds and (not resume_after or u <= resume_after)]
+        note = _completeness_line(len(fresh), unread)
+        # Oldest first: the rest stay undelivered and lead the next digest.
+        fresh = sorted(fresh, key=lambda p: p.published)[:MAX_POSTS]
+        plan = _build_post_chunks(fresh, user_id, now, max_message_bytes, note)
         key = plan[0][0]
         # Every text is stored before the digest is begun, so a replay has all of it.
-        saved = [{"digestKey": k, "posts": save_texts(c, **signed)} for k, c, _ in plan]
+        saved = [
+            {"digestKey": k, "posts": save_texts(c, **signed), "note": note} for k, c, _ in plan
+        ]
         issued = _ms(clock())
         message = f"begin-digest:{user_id}:{key}:{issued}:{_chunks_hash(saved)}"
         args = {"userId": user_id, **saved[0], "issuedAt": float(issued)}

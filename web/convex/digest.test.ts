@@ -118,10 +118,11 @@ describe("targets", () => {
 const ref = (key: string) => ({ key, hash: "h1", title: key, publication: "A", published: 1798374600123 });
 const keysOf = (chunk: { posts: { key: string }[] }) => chunk.posts.map((p) => p.key);
 
-async function chunkHash(chunks: { digestKey: string; posts: ReturnType<typeof ref>[] }[]) {
+async function chunkHash(chunks: { digestKey: string; posts: ReturnType<typeof ref>[]; note?: string }[]) {
   const encoded = JSON.stringify(chunks.map((c) => [
     c.digestKey,
     c.posts.map((p) => [p.key, p.hash, p.title, p.publication, p.published]),
+    c.note ?? "",
   ]));
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encoded));
   return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -138,7 +139,7 @@ describe("recordDigest", () => {
 
   test("hashes chunks the way the Python runner does", async () => {
     const posts = [{ ...ref("k"), title: 'café "☕"\u2028' }];
-    expect(await chunkHash([{ digestKey: "d", posts }])).toBe("847f1a2e80b123d0ee5c63187d0213e56bcddf179bb47740dbee28c47f5dabba");
+    expect(await chunkHash([{ digestKey: "d", posts }])).toBe("223f7c12dd7be7e8e1b742a4e43ffaa7ae2a5c9fb887a92236f3239cba059c2f");
   });
 
   async function beginArgs(userId: Id<"users">) {
@@ -246,6 +247,19 @@ describe("recordDigest", () => {
     await t.mutation(api.digest.beginDigest, args);
     const [row] = await t.query(api.digest.targets, await signedTargets());
     expect(row.pendingDigest).toEqual({ ...first, remaining });
+  });
+
+  test("keeps each chunk's completeness line and signs it", async () => {
+    const { t, userId } = await setup();
+    const posts = first.posts;
+    const chunk = { digestKey: "dk", posts, note: "1 new since your last digest, 1 included" };
+    const issuedAt = Date.now();
+    const signature = await hmacHex(SECRET, `begin-digest:${userId}:dk:${issuedAt}:${await chunkHash([chunk])}`);
+    const args = { userId, ...chunk, issuedAt, signature };
+    await expect(t.mutation(api.digest.beginDigest, { ...args, note: "0 new" })).rejects.toThrow(/Unauthorized/);
+    await t.mutation(api.digest.beginDigest, args);
+    const [row] = await t.query(api.digest.targets, await signedTargets());
+    expect(row.pendingDigest).toEqual(chunk);
   });
 
   test("rejects a signature made for another user", async () => {
