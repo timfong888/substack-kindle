@@ -50,7 +50,11 @@ Times are epoch milliseconds, UTC. Convex ids are opaque strings.
 **posts**: `key` (feed item guid; on Substack the canonical post URL; unique via `byKey`), `url?`, `title`,
 `publication`, `firstSeenAt`. **contentRevisions**: `postId` (→ posts), `hash` (sha256 hex of cleaned Markdown),
 `createdAt`; unique on `(postId, hash)`. **deliveries**: `userId`, `revisionId`, `postKey`, `digestKey`, `status`
-∈ {`sent`, `failed`}, `sentAt`. Bodies are not stored.
+∈ {`sent`, `failed`}, `sentAt`. These records hold no bodies.
+
+**newsletterTexts**: `hash` (sha256 hex of cleaned Markdown; unique via `byHash`), `storageId` (Convex file holding
+the Markdown), `lastUsedAt` (index `byLastUsedAt`). A daily cron purges files unused for more than 30 days. The digest
+runner does not call this store yet.
 
 Indexes and the queries they serve:
 

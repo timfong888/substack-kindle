@@ -24,14 +24,8 @@ import { query } from "./_generated/server";
 /** How far `issuedAt` may be from the server clock, either direction. */
 export const MAX_SKEW_MS = 5 * 60_000;
 
-/** hex(HMAC-SHA256(secret, "address:start:end:issuedAt")); integers only. */
-export async function pipelineSignature(
-  secret: string,
-  proxyAddress: string,
-  start: number,
-  end: number,
-  issuedAt: number,
-): Promise<string> {
+/** hex(HMAC-SHA256(secret, message)). */
+export async function hmacHex(secret: string, message: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -40,12 +34,19 @@ export async function pipelineSignature(
     false,
     ["sign"],
   );
-  const mac = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    enc.encode(`${proxyAddress}:${start}:${end}:${issuedAt}`),
-  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(message));
   return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** hex(HMAC-SHA256(secret, "address:start:end:issuedAt")); integers only. */
+export function pipelineSignature(
+  secret: string,
+  proxyAddress: string,
+  start: number,
+  end: number,
+  issuedAt: number,
+): Promise<string> {
+  return hmacHex(secret, `${proxyAddress}:${start}:${end}:${issuedAt}`);
 }
 
 /** Constant-time string comparison (over UTF-8 bytes); length mismatch still scans. */
@@ -59,19 +60,12 @@ export function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function assertPipelineSignature(args: {
-  proxyAddress: string;
-  start: number;
-  end: number;
-  issuedAt: number;
-  signature: string;
-}) {
+/** Throw unless `signature` signs `message` and `issuedAt` is recent. */
+export async function assertSigned(message: string, issuedAt: number, signature: string) {
   const secret = process.env.PIPELINE_SHARED_SECRET;
-  const { proxyAddress, start, end, issuedAt, signature } = args;
-  const canonical = [start, end, issuedAt].every(Number.isSafeInteger);
-  const fresh = Math.abs(Date.now() - issuedAt) <= MAX_SKEW_MS;
-  if (!secret || !canonical || !fresh) throw new Error("Unauthorized");
-  const expected = await pipelineSignature(secret, proxyAddress, start, end, issuedAt);
+  const fresh = Number.isSafeInteger(issuedAt) && Math.abs(Date.now() - issuedAt) <= MAX_SKEW_MS;
+  if (!secret || !fresh) throw new Error("Unauthorized");
+  const expected = await hmacHex(secret, message);
   if (!constantTimeEqual(signature, expected)) throw new Error("Unauthorized");
 }
 
@@ -88,8 +82,9 @@ export const listInboundForWindow = query({
     signature: v.string(),
   },
   handler: async (ctx, args) => {
-    await assertPipelineSignature(args);
-    const { proxyAddress, start, end } = args;
+    const { proxyAddress, start, end, issuedAt, signature } = args;
+    if (![start, end].every(Number.isSafeInteger)) throw new Error("Unauthorized");
+    await assertSigned(`${proxyAddress}:${start}:${end}:${issuedAt}`, issuedAt, signature);
     const user = await ctx.db
       .query("users")
       .withIndex("byProxyAddress", (q) => q.eq("proxyAddress", proxyAddress.trim().toLowerCase()))

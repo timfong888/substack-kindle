@@ -277,7 +277,7 @@ customers.
 
 1. Price point and free tier: free with limits (for example 3 publications, weekly digest), then $4/month or $40/year?
 2. Is the inbox copy a default or a paid feature? It doubles email volume but costs only about $0.10 per customer.
-3. Retention: how long do we keep newsletter Markdown? Shorter retention means lower storage cost and less exposure.
+3. Retention: decided 2026-12-27. Newsletter Markdown is purged 30 days after its last use.
 
 ## Kindle / Email Constraints (reference)
 
