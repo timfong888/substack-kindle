@@ -1,7 +1,8 @@
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalAction, internalMutation } from "./_generated/server";
+import { type ActionCtx, action, internalAction, internalMutation } from "./_generated/server";
+import { assertSigned } from "./pipeline";
 
 /*
  * Cleaned newsletter Markdown, one Convex file per content hash, so a replayed
@@ -11,41 +12,76 @@ import { internalAction, internalMutation } from "./_generated/server";
 export const RETENTION_MS = 30 * 24 * 60 * 60_000;
 const PURGE_BATCH = 100;
 
-/** Save the text (once per hash) and return its hash: hex SHA-256 of the UTF-8 bytes. */
+/** Hex SHA-256 of the UTF-8 bytes. */
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Save the text once per hash and return the hash. */
+async function storeText(ctx: ActionCtx, bytes: Uint8Array<ArrayBuffer>, hash: string) {
+  if (await ctx.runMutation(internal.newsletterText.use, { hashes: [hash] })) return hash;
+
+  const storageId = await ctx.storage.store(new Blob([bytes], { type: "text/markdown" }));
+  try {
+    await ctx.runMutation(internal.newsletterText.save, { hash, storageId });
+  } catch (error) {
+    await ctx.runMutation(internal.newsletterText.discard, { hash, storageId });
+    throw error;
+  }
+  return hash;
+}
+
+/** The stored texts, in the order asked, or null if any is missing: never a subset. */
+async function readTexts(ctx: ActionCtx, hashes: string[]): Promise<string[] | null> {
+  const ids: Id<"_storage">[] | null = await ctx.runMutation(internal.newsletterText.use, {
+    hashes,
+  });
+  if (ids === null) return null;
+  const blobs = await Promise.all(ids.map((id) => ctx.storage.get(id)));
+  if (!blobs.every((blob) => blob !== null)) return null;
+  return await Promise.all(blobs.map((blob) => blob.text()));
+}
+
 export const store = internalAction({
   args: { markdown: v.string() },
   handler: async (ctx, { markdown }): Promise<string> => {
     const bytes = new TextEncoder().encode(markdown);
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-    if (await ctx.runMutation(internal.newsletterText.use, { hashes: [hash] })) return hash;
-
-    const storageId = await ctx.storage.store(new Blob([bytes], { type: "text/markdown" }));
-    try {
-      await ctx.runMutation(internal.newsletterText.save, { hash, storageId });
-    } catch (error) {
-      await ctx.runMutation(internal.newsletterText.discard, { hash, storageId });
-      throw error;
-    }
-    return hash;
+    return await storeText(ctx, bytes, await sha256Hex(bytes));
   },
 });
 
-/** The stored texts, in the order asked. All of them or an error: never a subset. */
 export const replay = internalAction({
   args: { hashes: v.array(v.string()) },
   handler: async (ctx, { hashes }): Promise<string[]> => {
-    const ids: Id<"_storage">[] | null = await ctx.runMutation(internal.newsletterText.use, {
-      hashes,
-    });
-    if (ids === null) throw new Error("Stored text missing");
-    return await Promise.all(
-      ids.map(async (id) => {
-        const blob = await ctx.storage.get(id);
-        if (blob === null) throw new Error("Stored text missing");
-        return await blob.text();
-      }),
-    );
+    const texts = await readTexts(ctx, hashes);
+    if (texts === null) throw new Error("Stored text missing");
+    return texts;
+  },
+});
+
+/*
+ * Public wrappers for the Python runner, signed like pipeline.ts.
+ * Signature messages: `store-text:<hash>:<issuedAt>` and
+ * `replay-text:<hashes joined by ",">:<issuedAt>`.
+ */
+
+export const signedStore = action({
+  args: { markdown: v.string(), issuedAt: v.number(), signature: v.string() },
+  handler: async (ctx, { markdown, issuedAt, signature }): Promise<string> => {
+    const bytes = new TextEncoder().encode(markdown);
+    const hash = await sha256Hex(bytes);
+    await assertSigned(`store-text:${hash}:${issuedAt}`, issuedAt, signature);
+    return await storeText(ctx, bytes, hash);
+  },
+});
+
+/** Missing text is `null`, not an error: production hides error messages from clients. */
+export const signedReplay = action({
+  args: { hashes: v.array(v.string()), issuedAt: v.number(), signature: v.string() },
+  handler: async (ctx, { hashes, issuedAt, signature }): Promise<string[] | null> => {
+    await assertSigned(`replay-text:${hashes.join(",")}:${issuedAt}`, issuedAt, signature);
+    return await readTexts(ctx, hashes);
   },
 });
 
