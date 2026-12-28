@@ -1,9 +1,7 @@
 """Keep digest post bodies in Convex so a replay never depends on the feed.
 
-The runner calls ``save_texts`` for every post of a digest before it records the
-digest as begun, keeps the returned refs with the pending chunk, and rebuilds a
-pending chunk with ``load_posts``. Signing matches
-``web/convex/newsletterText.ts``.
+The runner calls ``save_texts`` before it records a digest as begun, and rebuilds
+a pending chunk with ``load_posts``. Signing matches ``web/convex/newsletterText.ts``.
 """
 
 from __future__ import annotations
