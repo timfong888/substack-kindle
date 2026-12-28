@@ -13,8 +13,10 @@ import type {
   FilterApi,
   FunctionReference,
 } from "convex/server";
+import type * as crons from "../crons.js";
 import type * as http from "../http.js";
 import type * as inbound from "../inbound.js";
+import type * as newsletterText from "../newsletterText.js";
 import type * as pipeline from "../pipeline.js";
 import type * as proxyAddress from "../proxyAddress.js";
 import type * as users from "../users.js";
@@ -28,8 +30,10 @@ import type * as users from "../users.js";
  * ```
  */
 declare const fullApi: ApiFromModules<{
+  crons: typeof crons;
   http: typeof http;
   inbound: typeof inbound;
+  newsletterText: typeof newsletterText;
   pipeline: typeof pipeline;
   proxyAddress: typeof proxyAddress;
   users: typeof users;

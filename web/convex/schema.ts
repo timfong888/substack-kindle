@@ -21,6 +21,15 @@ export default defineSchema({
     deletedAt: v.number(),
   }).index("byClerkUserId", ["clerkUserId"]),
 
+  // Cleaned newsletter Markdown, one file per content hash (see newsletterText.ts).
+  newsletterTexts: defineTable({
+    hash: v.string(),
+    storageId: v.id("_storage"),
+    lastUsedAt: v.number(),
+  })
+    .index("byHash", ["hash"])
+    .index("byLastUsedAt", ["lastUsedAt"]),
+
   receivedEmails: defineTable({
     userId: v.id("users"),
     resendEmailId: v.string(),
