@@ -40,4 +40,4 @@ jobs:
         if: env.CONVEX_URL != '' && env.PIPELINE_SHARED_SECRET != '' && env.RESEND_API_KEY != ''
         run: |
           uv sync --frozen --no-build
-          uv run --frozen substack-kindle-digest
+          uv run --frozen --no-build substack-kindle-digest
