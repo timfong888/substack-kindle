@@ -2,7 +2,8 @@ import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { DAILY_SLOT_UTC_HOUR, hmacHex, latestDailySlot } from "./digest";
+import { DAILY_SLOT_UTC_HOUR, latestDailySlot } from "./digest";
+import { hmacHex } from "./pipeline";
 import schema from "./schema";
 import { modules } from "./test.setup";
 
@@ -114,15 +115,31 @@ describe("targets", () => {
   });
 });
 
+const ref = (key: string) => ({ key, hash: "h1", title: key, publication: "A", published: 1798374600123 });
+const keysOf = (chunk: { posts: { key: string }[] }) => chunk.posts.map((p) => p.key);
+
+async function chunkHash(chunks: { digestKey: string; posts: ReturnType<typeof ref>[] }[]) {
+  const encoded = JSON.stringify(chunks.map((c) => [
+    c.digestKey,
+    c.posts.map((p) => [p.key, p.hash, p.title, p.publication, p.published]),
+  ]));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(encoded));
+  return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 describe("recordDigest", () => {
-  const first = { digestKey: "digest-1", postKeys: ["https://a.substack.com/p/one"] };
+  const first = { digestKey: "digest-1", posts: [ref("https://a.substack.com/p/one")] };
   const second = {
     digestKey: "digest-2",
-    postKeys: ["https://a.substack.com/p/café", 'quote" slash\\ tab\t ☕'],
+    posts: [ref("https://a.substack.com/p/café"), ref('quote" slash\\ tab\t ☕')],
   };
-  const third = { digestKey: "digest-3", postKeys: ["https://a.substack.com/p/three"] };
+  const third = { digestKey: "digest-3", posts: [ref("https://a.substack.com/p/three")] };
   const remaining = [second, third];
-  const remainingHash = "5169da49c7d864b3a88a48ca9d4b66247c8b22a306a731b61c66341bdc6226d1";
+
+  test("hashes chunks the way the Python runner does", async () => {
+    const posts = [{ ...ref("k"), title: 'café "☕"\u2028' }];
+    expect(await chunkHash([{ digestKey: "d", posts }])).toBe("847f1a2e80b123d0ee5c63187d0213e56bcddf179bb47740dbee28c47f5dabba");
+  });
 
   async function beginArgs(userId: Id<"users">) {
     const issuedAt = Date.now();
@@ -131,16 +148,20 @@ describe("recordDigest", () => {
       ...first,
       remaining,
       issuedAt,
-      signature: await hmacHex(SECRET, `begin-digest:${userId}:${first.digestKey}:${issuedAt}:${remainingHash}`),
+      signature: await hmacHex(
+        SECRET,
+        `begin-digest:${userId}:${first.digestKey}:${issuedAt}:${await chunkHash([first, ...remaining])}`,
+      ),
     };
   }
 
-  async function recordArgs(userId: Id<"users">, { digestKey, postKeys }: typeof first) {
+  async function recordArgs(userId: Id<"users">, chunk: typeof first) {
+    const { digestKey } = chunk;
     const issuedAt = Date.now();
     return {
       userId,
       digestKey,
-      posts: postKeys.map((key) => ({ key, title: key, publication: "A", hash: "h1" })),
+      posts: keysOf(chunk).map((key) => ({ key, title: key, publication: "A", hash: "h1" })),
       issuedAt,
       signature: await hmacHex(SECRET, `record-digest:${userId}:${digestKey}:${issuedAt}`),
     };
@@ -185,7 +206,7 @@ describe("recordDigest", () => {
     const [interrupted] = await t.query(api.digest.targets, await signedTargets());
     expect(interrupted).toMatchObject({
       pendingDigest: { ...second, remaining: [third] },
-      deliveredKeys: first.postKeys,
+      deliveredKeys: keysOf(first),
       lastDigestAt,
     });
     expect((await t.run((ctx) => ctx.db.get(userId)))?.digestRequestedAt).toBe(digestRequestedAt);
@@ -194,7 +215,7 @@ describe("recordDigest", () => {
     await t.mutation(api.digest.recordDigest, firstArgs); // delayed retry of the first record
     const [resumed] = await t.query(api.digest.targets, await signedTargets());
     expect(resumed.pendingDigest).toEqual(third);
-    expect(resumed.deliveredKeys.sort()).toEqual([...first.postKeys, ...second.postKeys].sort());
+    expect(resumed.deliveredKeys.sort()).toEqual([...keysOf(first), ...keysOf(second)].sort());
 
     const finalArgs = await recordArgs(userId, third);
     await t.mutation(api.digest.recordDigest, finalArgs);
@@ -205,17 +226,21 @@ describe("recordDigest", () => {
     expect(completed?.digestRequestedAt).toBeUndefined();
   });
 
-  test("binds the ordered remaining digest keys and post keys to the begin signature", async () => {
+  test("binds every chunk's refs, the first included, to the begin signature", async () => {
     const { t, userId } = await setup({ lastDigestAt: Date.now() });
     const args = await beginArgs(userId);
     for (const changed of [
       [],
       [third, second],
       [{ ...second, digestKey: "changed" }, third],
-      [{ ...second, postKeys: [...second.postKeys].reverse() }, third],
+      [{ ...second, posts: [...second.posts].reverse() }, third],
     ]) {
       await expect(t.mutation(api.digest.beginDigest, { ...args, remaining: changed }))
         .rejects.toThrow(/Unauthorized/);
+    }
+    for (const change of [{ key: "x" }, { hash: "x" }, { title: "x" }, { publication: "x" }, { published: 1 }]) {
+      const posts = [{ ...first.posts[0], ...change }];
+      await expect(t.mutation(api.digest.beginDigest, { ...args, posts })).rejects.toThrow(/Unauthorized/);
     }
     expect(await t.query(api.digest.targets, await signedTargets())).toEqual([]);
     await t.mutation(api.digest.beginDigest, args);
@@ -245,19 +270,20 @@ test("a feed continuation survives delivery and an empty pass closes the slot", 
   const digestKey = "partial";
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(resumeAfter));
   const hex = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  const postKeys = ["https://a.substack.com/p/one"];
+  const posts = [ref("https://a.substack.com/p/one")];
+  const signed = `begin-digest:${userId}:${digestKey}:${issuedAt}:${await chunkHash([{ digestKey, posts }])}`;
 
   await t.mutation(api.digest.beginDigest, {
-    userId, issuedAt, digestKey, postKeys, resumeAfter,
-    signature: await hmacHex(SECRET, `begin-digest:${userId}:${digestKey}:${issuedAt}:resume-after:${hex}`),
+    userId, issuedAt, digestKey, posts, resumeAfter,
+    signature: await hmacHex(SECRET, `${signed}:resume-after:${hex}`),
   });
   await t.mutation(api.digest.recordDigest, {
     userId, issuedAt, digestKey,
-    posts: postKeys.map((key) => ({ key, title: "One", publication: "A", hash: "h1" })),
+    posts: [{ key: posts[0].key, title: "One", publication: "A", hash: "h1" }],
     signature: await hmacHex(SECRET, `record-digest:${userId}:${digestKey}:${issuedAt}`),
   });
   const [continued] = await t.query(api.digest.targets, await signedTargets());
-  expect(continued).toMatchObject({ feedResumeAfter: resumeAfter, pendingDigest: null, deliveredKeys: postKeys });
+  expect(continued).toMatchObject({ feedResumeAfter: resumeAfter, pendingDigest: null, deliveredKeys: [posts[0].key] });
 
   await t.mutation(api.digest.markNoDigest, {
     userId, issuedAt, signature: await hmacHex(SECRET, `no-digest:${userId}:${issuedAt}`),
@@ -284,15 +310,17 @@ describe("beginDigest", () => {
   test("stores the pending digest, keeps the user due, and recordDigest clears it", async () => {
     const { t, userId } = await setup({ lastDigestAt: Date.now() }); // not due by schedule
     const issuedAt = Date.now();
+    const posts = [ref("https://a.substack.com/p/one")];
+    const hash = await chunkHash([{ digestKey: "dk", posts }]);
     await t.mutation(api.digest.beginDigest, {
       userId,
       digestKey: "dk",
-      postKeys: ["https://a.substack.com/p/one"],
+      posts,
       issuedAt,
-      signature: await hmacHex(SECRET, `begin-digest:${userId}:dk:${issuedAt}`),
+      signature: await hmacHex(SECRET, `begin-digest:${userId}:dk:${issuedAt}:${hash}`),
     });
     const [row] = await t.query(api.digest.targets, await signedTargets());
-    expect(row.pendingDigest).toEqual({ digestKey: "dk", postKeys: ["https://a.substack.com/p/one"] });
+    expect(row.pendingDigest).toEqual({ digestKey: "dk", posts });
     const at = Date.now();
     await t.mutation(api.digest.recordDigest, {
       userId,

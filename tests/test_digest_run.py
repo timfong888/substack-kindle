@@ -9,6 +9,7 @@ Every collaborator is injected; fixtures use example.com feeds.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import random
 import zipfile
 from contextlib import asynccontextmanager
@@ -78,12 +79,33 @@ class FakeConvex:
         self.targets = targets
         self.queries: list[tuple[str, dict]] = []
         self.mutations: list[tuple[str, dict]] = []
+        self.texts: dict[str, str] = {}
+        self.log: list[str] = []
+
+    def action(self, path, args):
+        self.log.append(path)
+        if path == "newsletterText:signedStore":
+            digest = hashlib.sha256(args["markdown"].encode()).hexdigest()
+            self.texts[digest] = args["markdown"]
+            return digest
+        assert path == "newsletterText:signedReplay"
+        if any(h not in self.texts for h in args["hashes"]):
+            return None
+        return [self.texts[h] for h in args["hashes"]]
+
+    def stored(self, key, markdown="Stored body."):
+        """Keep a text as an earlier run would have, and return its ref."""
+        digest = hashlib.sha256(markdown.encode()).hexdigest()
+        self.texts[digest] = markdown
+        meta = {"title": "T", "publication": "A", "published": 1794895200000.0}
+        return {"key": key, "hash": digest, **meta}
 
     def query(self, path, args):
         self.queries.append((path, args))
         return self.targets
 
     def mutation(self, path, args):
+        self.log.append(path)
         self.mutations.append((path, args))
         return None
 
@@ -155,7 +177,7 @@ def test_sends_only_new_posts_inside_the_window_from_the_users_sender():
 
     assert [m[0] for m in convex.mutations] == ["digest:beginDigest", "digest:recordDigest"]
     begin = convex.mutations[0][1]
-    assert begin["postKeys"] == ["https://a.example.com/p/fresh"]
+    assert [ref["key"] for ref in begin["posts"]] == ["https://a.example.com/p/fresh"]
     path, args = convex.mutations[1]
     assert begin["digestKey"] == args["digestKey"]
     assert [p["key"] for p in args["posts"]] == ["https://a.example.com/p/fresh"]
@@ -331,7 +353,7 @@ def test_feed_failures_never_log_the_url_or_error_text(capsys):
 
 def test_signatures_use_the_time_of_each_call_not_the_batch_start():
     convex = FakeConvex([_target()])
-    ticks = iter([NOW, NOW, NOW.replace(minute=30)])  # targets, begin, then the record call
+    ticks = iter([NOW, NOW, NOW, NOW.replace(minute=30)])  # targets, save, begin, record
 
     run_digests(
         convex=convex,
@@ -371,27 +393,78 @@ def test_only_a_completed_idempotent_send_counts_as_already_sent():
     assert not is_already_sent(ResendError("Resend returned HTTP 500: internal_server_error"))
 
 
-def test_pending_digest_with_no_remaining_posts_retires_without_sending():
-    pending = {"digestKey": "saved", "postKeys": ["https://a.example.com/p/ancient"]}
-    convex = FakeConvex([_target(pendingDigest=pending)])
-    send = FakeSender()
-    summary = _run(convex, send)
-    assert summary.empty == 1 and summary.failed == 0
-    assert send.calls == []
-    [(path, args)] = convex.mutations
-    assert path == "digest:recordDigest"
-    assert (args["digestKey"], args["posts"]) == ("saved", [])
+NO_FEEDS = {"unused": b""}  # a replay that reads any feed fails on the missing URL
 
 
-def test_a_pending_digest_is_finished_before_new_posts_are_considered():
-    # Earlier run: sent "old" but failed to record. Since then "fresh" appeared.
-    pending = {"digestKey": "digest-user1-pendingkey", "postKeys": ["https://a.example.com/p/old"]}
-    convex = FakeConvex([_target(deliveredKeys=[], pendingDigest=pending)])
+def test_texts_are_stored_before_the_digest_is_begun_and_the_refs_are_signed():
+    convex = FakeConvex([_target()])
+    _run(convex, FakeSender())
+
+    assert convex.log == [
+        "newsletterText:signedStore",
+        "digest:beginDigest",
+        "digest:recordDigest",
+    ]
+    args = convex.mutations[0][1]
+    assert convex.texts[args["posts"][0]["hash"]].strip() == "Fresh body."
+    key, issued = args["digestKey"], int(args["issuedAt"])
+    signed = f"begin-digest:user1:{key}:{issued}:{digest_run._chunks_hash([args])}"
+    assert args["signature"] == sign(SECRET, signed)
+    # Same vector as web/convex/digest.test.ts.
+    ref = {"key": "k", "hash": "h1", "title": 'café "☕"\u2028', "publication": "A"}
+    chunk = {"digestKey": "d", "posts": [{**ref, "published": 1798374600123.0}]}
+    vector = "847f1a2e80b123d0ee5c63187d0213e56bcddf179bb47740dbee28c47f5dabba"
+    assert digest_run._chunks_hash([chunk]) == vector
+
+
+def test_a_failed_text_save_begins_and_sends_nothing():
+    class Broken(FakeConvex):
+        def action(self, path, args):
+            raise RuntimeError("storage down")
+
+    convex, send = Broken([_target()]), FakeSender()
+    assert _run(convex, send).failed == 1
+    assert (convex.mutations, send.calls) == ([], [])
+
+
+def test_a_pending_digest_replays_its_stored_chunks_without_reading_feeds():
+    convex = FakeConvex([])
+    refs = [convex.stored("post-two", "Two."), convex.stored("post-one", "One.")]
+    pending = {
+        "digestKey": "saved-first",
+        "posts": refs[:1],
+        "remaining": [{"digestKey": "saved-second", "posts": refs[1:]}],
+    }
+    convex.targets = [_target(pendingDigest=pending)]
     send = FakeSender()
-    _run(convex, send)
-    assert send.calls[0]["idempotency_key"] == "digest-user1-pendingkey"
-    assert [m[0] for m in convex.mutations] == ["digest:recordDigest"]  # no new begin
-    assert [p["key"] for p in convex.mutations[0][1]["posts"]] == ["https://a.example.com/p/old"]
+
+    assert _run(convex, send, NO_FEEDS).sent == 1
+    assert [call["idempotency_key"] for call in send.calls] == ["saved-first", "saved-second"]
+    assert [
+        (path, [(p["key"], p["hash"]) for p in args["posts"]]) for path, args in convex.mutations
+    ] == [
+        ("digest:recordDigest", [("post-two", refs[0]["hash"])]),
+        ("digest:recordDigest", [("post-one", refs[1]["hash"])]),
+    ]
+
+
+def test_a_chunk_with_missing_text_is_retired_unsent_and_later_chunks_still_go():
+    convex = FakeConvex([])
+    gone = convex.stored("gone", "Purged.")
+    pending = {
+        "digestKey": "saved",
+        "posts": [convex.stored("kept", "Kept."), gone],
+        "remaining": [{"digestKey": "later", "posts": [convex.stored("last", "Last.")]}],
+    }
+    del convex.texts[gone["hash"]]
+    convex.targets = [_target(pendingDigest=pending)]
+    send = FakeSender()
+
+    assert _run(convex, send, NO_FEEDS).sent == 1
+    assert [call["idempotency_key"] for call in send.calls] == ["later"]
+    assert [
+        (args["digestKey"], [p["key"] for p in args["posts"]]) for _, args in convex.mutations
+    ] == [("saved", []), ("later", ["last"])]
 
 
 # ---------------------------------------------------------------- size budget
@@ -506,70 +579,15 @@ def test_oversized_epub_is_split_at_post_boundaries_into_separate_valid_digests(
     records = [m for m in convex.mutations if m[0] == "digest:recordDigest"]
     assert len(begins) == 1 and len(records) == 2
     assert begins[0][1]["digestKey"] == send.calls[0]["idempotency_key"]
-    assert begins[0][1]["remaining"] == [
-        {
-            "digestKey": send.calls[1]["idempotency_key"],
-            "postKeys": ["https://a.example.com/p/post-one"],
-        }
-    ]
+    [rest] = begins[0][1]["remaining"]
+    assert rest["digestKey"] == send.calls[1]["idempotency_key"]
+    assert [ref["key"] for ref in rest["posts"]] == ["https://a.example.com/p/post-one"]
     # Every post recorded exactly once across both chunks
     recorded_keys = {p["key"] for r in records for p in r[1]["posts"]}
     assert recorded_keys == {
         "https://a.example.com/p/post-one",
         "https://a.example.com/p/post-two",
     }
-
-
-def test_pending_multipart_replays_each_saved_chunk_before_considering_new_posts():
-    keys = ["https://a.example.com/p/post-two", "https://a.example.com/p/post-one"]
-    pending = {
-        "digestKey": "saved-first",
-        "postKeys": keys[:1],
-        "remaining": [{"digestKey": "saved-second", "postKeys": keys[1:]}],
-    }
-    convex = FakeConvex([_target(pendingDigest=pending)])
-    send = FakeSender()
-
-    summary = run_digests(
-        convex=convex,
-        secret=SECRET,
-        http_get=lambda url: FEED_TWO_FRESH,
-        send=send,
-        now=NOW,
-    )
-
-    assert summary.sent == 1 and summary.failed == 0
-    assert [call["idempotency_key"] for call in send.calls] == ["saved-first", "saved-second"]
-    assert [(path, [p["key"] for p in args["posts"]]) for path, args in convex.mutations] == [
-        ("digest:recordDigest", keys[:1]),
-        ("digest:recordDigest", keys[1:]),
-    ]
-
-
-def test_pending_replay_drops_missing_posts_without_blocking_later_chunks():
-    pending = {
-        "digestKey": "saved",
-        "postKeys": ["https://a.example.com/p/fresh", "missing-post"],
-        "remaining": [
-            {"digestKey": "gone", "postKeys": ["another-missing-post"]},
-            {"digestKey": "later", "postKeys": ["https://a.example.com/p/old"]},
-        ],
-    }
-    convex = FakeConvex([_target(pendingDigest=pending)])
-    send = FakeSender()
-
-    summary = _run(convex, send)
-
-    assert summary.sent == 1 and summary.failed == 0
-    assert [call["idempotency_key"] for call in send.calls] == ["saved", "later"]
-    assert [
-        (path, args["digestKey"], [p["key"] for p in args["posts"]])
-        for path, args in convex.mutations
-    ] == [
-        ("digest:recordDigest", "saved", ["https://a.example.com/p/fresh"]),
-        ("digest:recordDigest", "gone", []),
-        ("digest:recordDigest", "later", ["https://a.example.com/p/old"]),
-    ]
 
 
 # ---------------------------------------------------------------- byte cap (finding #5)
@@ -718,23 +736,6 @@ def test_feed_budget_keeps_last_success_and_resumes_unchecked_feeds_next_run(mon
     assert fetched == [a, b]
     assert "resumeAfter" not in convex.mutations[0][1]
     assert len(send.calls) == 2
-
-
-def test_budget_cut_during_replay_leaves_unchecked_feeds_eligible(monkeypatch):
-    a, b = ("https://a.example.com/feed", "https://b.example.com/feed")
-    ticks = iter([0, 60])
-    monkeypatch.setattr(digest_run, "monotonic", lambda: next(ticks))
-    pending = {
-        "digestKey": "saved",
-        "postKeys": ["https://a.example.com/p/fresh", "https://b.example.com/p/unread"],
-    }
-    convex = FakeConvex([_target(feedUrls=[a, b], pendingDigest=pending)])
-    send = FakeSender()
-
-    assert _run(convex, send).sent == 1
-    [(path, args)] = convex.mutations
-    assert (path, args["digestKey"], args["resumeAfter"]) == ("digest:recordDigest", "saved", a)
-    assert [p["key"] for p in args["posts"]] == ["https://a.example.com/p/fresh"]
 
 
 # ---------------------------------------------------------------- content type (finding #7)

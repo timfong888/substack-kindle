@@ -2,7 +2,14 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
 export const emailKind = v.union(v.literal("newsletter"), v.literal("confirmation"));
-export const digestChunk = v.object({ digestKey: v.string(), postKeys: v.array(v.string()) });
+export const postRef = v.object({
+  key: v.string(),
+  hash: v.string(),
+  title: v.string(),
+  publication: v.string(),
+  published: v.number(),
+});
+export const digestChunk = v.object({ digestKey: v.string(), posts: v.array(postRef) });
 
 export default defineSchema({
   users: defineTable({
@@ -48,7 +55,7 @@ export default defineSchema({
 
   // Content model: a post (one URL/guid) has immutable revisions (a hash of the
   // body as delivered); a delivery is one revision sent to one user in one digest.
-  // Bodies are not stored: the runner re-reads the public feed.
+  // Bodies are in `newsletterTexts`, so a replay never re-reads the feed.
   posts: defineTable({
     key: v.string(), // the feed item's guid (Substack: the canonical post URL)
     url: v.optional(v.string()),

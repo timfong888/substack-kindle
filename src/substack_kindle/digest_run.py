@@ -31,6 +31,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import urljoin, urlsplit
@@ -40,6 +41,7 @@ from .cover import CoverPost, render_cover
 from .job_epub import build_job_epub
 from .rss_fetch import fetch_posts, parse_feed
 from .size_budget import RESEND_MAX_MESSAGE_BYTES, plan_send
+from .stored_text import load_posts, save_texts
 from .whitelist_check import ensure_distinct_local_parts
 
 LOOKBACK_DAYS = 7
@@ -85,6 +87,7 @@ class DigestTooLarge(Exception):
 class Convex(Protocol):
     def query(self, path: str, args: dict[str, Any]) -> Any: ...
     def mutation(self, path: str, args: dict[str, Any]) -> Any: ...
+    def action(self, path: str, args: dict[str, Any]) -> Any: ...
 
 
 SendFn = Callable[..., str]
@@ -163,8 +166,6 @@ async def safe_http_get(
     if open_stream is not None:
         return await fetch(open_stream)
 
-    from functools import partial
-
     import httpx
 
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -172,7 +173,7 @@ async def safe_http_get(
 
 
 class ConvexHttp:
-    """Minimal Convex HTTP API client (``POST /api/query`` and ``/api/mutation``)."""
+    """Minimal Convex HTTP API client (``POST /api/query``, ``mutation`` and ``action``)."""
 
     def __init__(self, url: str, post: Callable[..., Any]) -> None:
         self._base = url.rstrip("/")
@@ -196,6 +197,9 @@ class ConvexHttp:
 
     def mutation(self, path: str, args: dict[str, Any]) -> Any:
         return self._call("mutation", path, args)
+
+    def action(self, path: str, args: dict[str, Any]) -> Any:
+        return self._call("action", path, args)
 
 
 @dataclass
@@ -278,12 +282,15 @@ def _build_post_chunks(
 
 
 def _rebuild_pending(
-    pending: dict[str, Any], posts: list[Any], now: datetime, max_message_bytes: int
+    pending: dict[str, Any],
+    load: Callable[[list[dict[str, Any]]], list[Any] | None],
+    now: datetime,
+    max_message_bytes: int,
 ) -> Iterator[PostChunk]:
-    by_key = {post.guid: post for post in posts}
     for chunk in (pending, *pending.get("remaining", [])):
         key = chunk["digestKey"]
-        chunk_posts = [by_key[post_key] for post_key in chunk["postKeys"] if post_key in by_key]
+        # Missing text is permanent: an empty chunk is recorded, which retires it.
+        chunk_posts = load(chunk["posts"]) or []
         attachment = (
             _epub_to_send(chunk_posts, key, now, max_message_bytes) if chunk_posts else None
         )
@@ -326,6 +333,19 @@ def _readable_feeds(
     return good, None
 
 
+def _chunks_hash(chunks: list[dict[str, Any]]) -> str:
+    """The hash ``beginDigest`` signs; ``int`` because JavaScript writes no ``.0``."""
+    rows = [
+        [c["digestKey"], [
+            [r["key"], r["hash"], r["title"], r["publication"], int(r["published"])]
+            for r in c["posts"]
+        ]]
+        for c in chunks
+    ]
+    encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _with_resume(message: str, args: dict[str, Any], resume_after: str | None) -> str:
     if resume_after is None:
         return message
@@ -351,12 +371,13 @@ def _digest_one(
     delivered = set(target.get("deliveredKeys") or [])
     pending = target.get("pendingDigest")
     cursor = target.get("feedResumeAfter")
-    urls = sorted(target["feedUrls"])
-    start = bisect_right(urls, cursor) if cursor is not None else 0
-    end = pending.get("resumeAfter") if pending else None
-    urls = urls[start:bisect_right(urls, end) if end is not None else len(urls)]
+    # A pending digest is rebuilt from stored text, so it reads no feeds.
+    urls = [] if pending else sorted(target["feedUrls"])
+    if cursor is not None:
+        urls = urls[bisect_right(urls, cursor) :]
+    signed = {"convex": convex, "secret": secret, "clock": clock}
     feeds, resume_after = _readable_feeds(urls, http_get)
-    if urls and not feeds and resume_after is None and (pending or cursor is None):
+    if urls and not feeds and resume_after is None and cursor is None:
         raise FeedsUnavailable("all feeds in this pass were unreadable")
     posts = (
         fetch_posts(
@@ -368,8 +389,7 @@ def _digest_one(
         if feeds else []
     )
     if pending:
-        # Unchecked feeds remain eligible for the next pass if replay hits the budget.
-        chunks = _rebuild_pending(pending, posts, now, max_message_bytes)
+        chunks = _rebuild_pending(pending, partial(load_posts, **signed), now, max_message_bytes)
     else:
         fresh = []
         for post in posts:
@@ -387,22 +407,14 @@ def _digest_one(
 
         fresh = sorted(fresh, key=lambda p: p.published)[-MAX_POSTS:]
         plan = _build_post_chunks(fresh, user_id, now, max_message_bytes)
-        key, first, _ = plan[0]
-        remaining = [(key, [p.guid for p in chunk]) for key, chunk, _ in plan[1:]]
+        key = plan[0][0]
+        # Every text is stored before the digest is begun, so a replay has all of it.
+        saved = [{"digestKey": k, "posts": save_texts(c, **signed)} for k, c, _ in plan]
         issued = _ms(clock())
-        message = f"begin-digest:{user_id}:{key}:{issued}"
-        args = {
-            "userId": user_id,
-            "digestKey": key,
-            "postKeys": [p.guid for p in first],
-            "issuedAt": float(issued),
-        }
-        if remaining:
-            encoded = json.dumps(remaining, ensure_ascii=False, separators=(",", ":")).encode()
-            message += ":" + hashlib.sha256(encoded).hexdigest()
-            args["remaining"] = [
-                {"digestKey": key, "postKeys": post_keys} for key, post_keys in remaining
-            ]
+        message = f"begin-digest:{user_id}:{key}:{issued}:{_chunks_hash(saved)}"
+        args = {"userId": user_id, **saved[0], "issuedAt": float(issued)}
+        if saved[1:]:
+            args["remaining"] = saved[1:]
         args["signature"] = sign(secret, _with_resume(message, args, resume_after))
         convex.mutation("digest:beginDigest", args)
         chunks = iter(plan)
@@ -424,10 +436,7 @@ def _digest_one(
             ],
             "issuedAt": float(issued),
         }
-        message = f"record-digest:{user_id}:{digest_key}:{issued}"
-        args["signature"] = sign(
-            secret, _with_resume(message, args, resume_after if pending else None)
-        )
+        args["signature"] = sign(secret, f"record-digest:{user_id}:{digest_key}:{issued}")
         convex.mutation("digest:recordDigest", args)
 
     sent = False
