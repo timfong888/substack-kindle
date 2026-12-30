@@ -448,6 +448,48 @@ def test_a_pending_digest_replays_its_stored_chunks_without_reading_feeds():
     ]
 
 
+def test_a_replay_with_a_failing_feed_never_sends_a_saved_post_again():
+    a, b = "https://a.example.com/feed", "https://b.example.com/feed"
+    feed_b = FEED_A.replace(b"a.example.com", b"b.example.com")
+    fresh = {"https://a.example.com/p/fresh", "https://b.example.com/p/fresh"}
+    old = ["https://a.example.com/p/old", "https://b.example.com/p/old"]
+
+    class RecordLost(FakeConvex):
+        def mutation(self, path, args):
+            super().mutation(path, args)
+            if path == "digest:recordDigest" and len(self.mutations) == 2:
+                raise RuntimeError("not committed")
+
+    convex = RecordLost([_target(feedUrls=[a, b], deliveredKeys=old)])
+    accepted: list[str] = []
+
+    def send(*, idempotency_key, **kwargs):
+        if idempotency_key in accepted:
+            raise AlreadySent()
+        accepted.append(idempotency_key)
+
+    assert _run(convex, send, {a: FEED_A, b: feed_b}).failed == 1
+    begun = convex.mutations[0][1]
+
+    pending = {k: v for k, v in begun.items() if k not in ("userId", "issuedAt", "signature")}
+    convex.targets = [_target(feedUrls=[a, b], deliveredKeys=old, pendingDigest=pending)]
+    assert _run(convex, send, {a: FEED_A, b: b"<html>"}).sent == 1
+    recorded = {p["key"] for p in convex.mutations[-1][1]["posts"]}
+    assert recorded == fresh
+
+    convex.targets = [_target(feedUrls=[a, b], deliveredKeys=[*old, *recorded])]
+    assert _run(convex, send, {a: FEED_A, b: feed_b}).empty == 1
+    assert accepted == [begun["digestKey"]]
+
+
+def test_the_idempotency_key_changes_when_a_posts_text_changes():
+    send = FakeSender()
+    for feed in (FEED_A, FEED_A, FEED_A.replace(b"Fresh body.", b"Corrected body.")):
+        _run(FakeConvex([_target()]), send, {"https://a.example.com/feed": feed})
+    first, same, edited = [call["idempotency_key"] for call in send.calls]
+    assert first == same != edited
+
+
 def test_a_chunk_with_missing_text_is_retired_unsent_and_later_chunks_still_go():
     convex = FakeConvex([])
     gone = convex.stored("gone", "Purged.")
