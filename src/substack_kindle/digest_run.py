@@ -337,16 +337,35 @@ def _readable_feeds(
     return good, None
 
 
-def _completeness_line(arrived: int, unread: list[str]) -> str:
-    """What the reader checks the digest against. Feeds are named by host only:
-    a feed URL may carry a private token."""
-    line = f"{arrived} new since your last digest, {min(arrived, MAX_POSTS)} included"
-    if arrived > MAX_POSTS:
-        line += f", {arrived - MAX_POSTS} waiting"
+def _completeness_line(found: int, held_over: int, unread: list[str], unchecked: int) -> str:
+    """What the reader checks the digest against. Posts an earlier digest reported
+    as waiting are "held over", never new again. Feeds are named by host only: a
+    feed URL may carry a private token."""
+    line = f"{found - held_over} new since your last digest"
+    if held_over:
+        line += f", {held_over} held over"
+    line += f", {min(found, MAX_POSTS)} included"
+    if found > MAX_POSTS:
+        line += f", {found - MAX_POSTS} waiting"
     if unread:
         hosts = sorted({urlsplit(url).hostname or "?" for url in unread})
         line += f". Could not read: {', '.join(hosts)}"
+    if unchecked:
+        line += f". Not checked yet: {unchecked} feed{'s' if unchecked > 1 else ''}"
     return line
+
+
+def _post_id(post: Any) -> str:
+    """A short stand-in for the guid, which has no length limit."""
+    return hashlib.sha256(post.guid.encode()).hexdigest()[:16]
+
+
+def _carry(waiting: dict[str, int], unread: list[str]) -> str | None:
+    """What the next run must know: posts already reported as waiting (id to
+    published ms) and failed feeds no digest has named. Convex stores it as is."""
+    if not waiting and not unread:
+        return None
+    return json.dumps({"waiting": waiting, "unread": unread}, separators=(",", ":"))
 
 
 def _chunks_hash(chunks: list[dict[str, Any]]) -> str:
@@ -362,11 +381,18 @@ def _chunks_hash(chunks: list[dict[str, Any]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _with_resume(message: str, args: dict[str, Any], resume_after: str | None) -> str:
-    if resume_after is None:
-        return message
-    args["resumeAfter"] = resume_after
-    return f"{message}:resume-after:{hashlib.sha256(resume_after.encode()).hexdigest()}"
+def _with_state(
+    message: str, args: dict[str, Any], resume_after: str | None, carry: str | None
+) -> str:
+    """Add the optional state for the next run to ``args`` and to the signed message."""
+    for name, label, value in (
+        ("resumeAfter", "resume-after", resume_after),
+        ("carry", "carry", carry),
+    ):
+        if value is not None:
+            args[name] = value
+            message += f":{label}:{hashlib.sha256(value.encode()).hexdigest()}"
+    return message
 
 
 def _digest_one(
@@ -392,6 +418,7 @@ def _digest_one(
     if cursor is not None:
         urls = urls[bisect_right(urls, cursor) :]
     signed = {"convex": convex, "secret": secret, "clock": clock}
+    window_start = now - timedelta(days=LOOKBACK_DAYS)
     feeds, resume_after = _readable_feeds(urls, http_get)
     if urls and not feeds and resume_after is None and cursor is None:
         raise FeedsUnavailable("all feeds in this pass were unreadable")
@@ -399,7 +426,7 @@ def _digest_one(
         fetch_posts(
             feeds.__getitem__,
             feed_urls=list(feeds),
-            window_start=now - timedelta(days=LOOKBACK_DAYS),
+            window_start=window_start,
             window_end=now,
         )
         if feeds else []
@@ -412,20 +439,32 @@ def _digest_one(
             if post.guid not in delivered:
                 delivered.add(post.guid)
                 fresh.append(post)
+        checked = urls[: bisect_right(urls, resume_after)] if resume_after else urls
+        carried = json.loads(target.get("digestCarry") or "{}")
+        waiting = {
+            i: published for i, published in carried.get("waiting", {}).items()
+            if published >= _ms(window_start)
+        }
+        still_unread = set(carried.get("unread", [])).intersection(target["feedUrls"])
+        unread = sorted(still_unread.union(checked).difference(feeds))
         if not fresh:
             issued = _ms(clock())
             args: dict[str, Any] = {"userId": user_id, "issuedAt": float(issued)}
+            message = f"no-digest:{user_id}:{issued}"
             args["signature"] = sign(
-                secret, _with_resume(f"no-digest:{user_id}:{issued}", args, resume_after)
+                secret, _with_state(message, args, resume_after, _carry(waiting, unread))
             )
             convex.mutation("digest:markNoDigest", args)
             return "empty"
 
-        # Unchecked feeds (past the time budget) are not unread: a later pass reads them.
-        unread = [u for u in urls if u not in feeds and (not resume_after or u <= resume_after)]
-        note = _completeness_line(len(fresh), unread)
+        held_over = sum(_post_id(p) in waiting for p in fresh)
+        note = _completeness_line(len(fresh), held_over, unread, len(urls) - len(checked))
         # Oldest first: the rest stay undelivered and lead the next digest.
-        fresh = sorted(fresh, key=lambda p: p.published)[:MAX_POSTS]
+        fresh.sort(key=lambda p: p.published)
+        fresh, overflow = fresh[:MAX_POSTS], fresh[MAX_POSTS:]
+        for post in fresh:
+            waiting.pop(_post_id(post), None)
+        waiting.update((_post_id(p), _ms(p.published)) for p in overflow)
         plan = _build_post_chunks(fresh, user_id, now, max_message_bytes, note)
         key = plan[0][0]
         # Every text is stored before the digest is begun, so a replay has all of it.
@@ -437,7 +476,9 @@ def _digest_one(
         args = {"userId": user_id, **saved[0], "issuedAt": float(issued)}
         if saved[1:]:
             args["remaining"] = saved[1:]
-        args["signature"] = sign(secret, _with_resume(message, args, resume_after))
+        args["signature"] = sign(
+            secret, _with_state(message, args, resume_after, _carry(waiting, []))
+        )
         convex.mutation("digest:beginDigest", args)
         chunks = iter(plan)
 

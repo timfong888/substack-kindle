@@ -36,6 +36,8 @@ export default defineSchema({
     digestRequestedAt: v.optional(v.number()),
     lastDigestAt: v.optional(v.number()),
     feedResumeAfter: v.optional(v.string()),
+    // The runner's own JSON for its next run: posts reported as waiting, feeds not yet named as failed.
+    digestCarry: v.optional(v.string()),
     // The next chunk and ordered remainder are stored before any sends, so
     // retries keep the same chunk boundaries and idempotency keys.
     pendingDigest: v.optional(v.object({

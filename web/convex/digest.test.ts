@@ -99,6 +99,7 @@ describe("targets", () => {
         lastDigestAt: null,
         pendingDigest: null,
         feedResumeAfter: null,
+        digestCarry: null,
       },
     ]);
   });
@@ -306,6 +307,28 @@ test("a feed continuation survives delivery and an empty pass closes the slot", 
 });
 
 describe("markNoDigest", () => {
+  test("keeps the runner's carried state for the next run, signed, until a run sends none", async () => {
+    const { t, userId } = await setup();
+    const mark = async (signed?: string, sent = signed) => {
+      const issuedAt = Date.now();
+      const hash = signed && Buffer.from(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(signed)),
+      ).toString("hex");
+      const message = `no-digest:${userId}:${issuedAt}${hash ? `:carry:${hash}` : ""}`;
+      await t.mutation(api.digest.markNoDigest, {
+        userId, issuedAt, signature: await hmacHex(SECRET, message), carry: sent,
+      });
+      return (await t.run((ctx) => ctx.db.get(userId)))?.digestCarry;
+    };
+    const carry = '{"waiting":{"ab":1},"unread":[]}';
+    await expect(mark(carry, "{}")).rejects.toThrow(/Unauthorized/);
+    expect(await mark(carry)).toBe(carry);
+    await t.run((ctx) => ctx.db.patch(userId, { digestRequestedAt: Date.now() }));
+    const [row] = await t.query(api.digest.targets, await signedTargets());
+    expect(row.digestCarry).toBe(carry);
+    expect(await mark()).toBeUndefined();
+  });
+
   test("stamps lastDigestAt and clears the request", async () => {
     const { t, userId } = await setup({ digestRequestedAt: Date.now() });
     const issuedAt = Date.now();

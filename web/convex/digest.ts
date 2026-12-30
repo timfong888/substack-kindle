@@ -29,10 +29,14 @@ function hex(bytes: ArrayBuffer) {
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function withResume(message: string, resumeAfter: string | undefined) {
-  if (resumeAfter === undefined) return message;
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(resumeAfter));
-  return `${message}:resume-after:${hex(hash)}`;
+/** Signed optional state: append `:<label>:<sha256 of value>` for each value that is set. */
+async function withState(message: string, resumeAfter: string | undefined, carry: string | undefined) {
+  for (const [label, value] of [["resume-after", resumeAfter], ["carry", carry]]) {
+    if (value === undefined) continue;
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    message += `:${label}:${hex(hash)}`;
+  }
+  return message;
 }
 
 function finishPass(resumeAfter: string | undefined, now: number) {
@@ -83,6 +87,7 @@ export const targets = query({
         lastDigestAt: user.lastDigestAt ?? null,
         pendingDigest: user.pendingDigest ?? null,
         feedResumeAfter: user.feedResumeAfter ?? null,
+        digestCarry: user.digestCarry ?? null,
       });
     }
     return out;
@@ -182,10 +187,11 @@ export const beginDigest = mutation({
     note: v.optional(v.string()),
     remaining: v.optional(v.array(digestChunk)),
     resumeAfter: v.optional(v.string()),
+    carry: v.optional(v.string()),
     issuedAt: v.number(),
     signature: v.string(),
   },
-  handler: async (ctx, { userId, issuedAt, signature, remaining, resumeAfter, ...first }) => {
+  handler: async (ctx, { userId, issuedAt, signature, remaining, resumeAfter, carry, ...first }) => {
     const chunks = JSON.stringify(
       [first, ...(remaining ?? [])].map((chunk) => [
         chunk.digestKey,
@@ -195,10 +201,11 @@ export const beginDigest = mutation({
     );
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(chunks));
     const message = `begin-digest:${userId}:${first.digestKey}:${issuedAt}:${hex(hash)}`;
-    await assertSigned(await withResume(message, resumeAfter), issuedAt, signature);
+    await assertSigned(await withState(message, resumeAfter, carry), issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null) return;
     await ctx.db.patch(userId, {
+      digestCarry: carry,
       pendingDigest: { ...first, remaining: remaining?.length ? remaining : undefined, resumeAfter },
     });
   },
@@ -210,12 +217,13 @@ export const beginDigest = mutation({
 export const markNoDigest = mutation({
   args: {
     userId: v.id("users"), issuedAt: v.number(), signature: v.string(), resumeAfter: v.optional(v.string()),
+    carry: v.optional(v.string()),
   },
-  handler: async (ctx, { userId, issuedAt, signature, resumeAfter }) => {
-    const message = await withResume(`no-digest:${userId}:${issuedAt}`, resumeAfter);
+  handler: async (ctx, { userId, issuedAt, signature, resumeAfter, carry }) => {
+    const message = await withState(`no-digest:${userId}:${issuedAt}`, resumeAfter, carry);
     await assertSigned(message, issuedAt, signature);
     const user = await ctx.db.get(userId);
     if (user === null || user.pendingDigest !== undefined) return;
-    await ctx.db.patch(userId, finishPass(resumeAfter, Date.now()));
+    await ctx.db.patch(userId, { ...finishPass(resumeAfter, Date.now()), digestCarry: carry });
   },
 });
