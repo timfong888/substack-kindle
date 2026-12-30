@@ -217,8 +217,9 @@ WORDS_PER_MINUTE = 230
 
 
 def _post_chunk_key(user_id: str, posts: list[Any]) -> str:
-    keys = "\n".join(p.guid for p in posts)
-    return f"digest-{user_id}-{hashlib.sha256(keys.encode()).hexdigest()[:16]}"
+    """The idempotency key: one key per exact chunk, so other contents never share it."""
+    contents = json.dumps([[p.guid, p.title, p.sender, p.markdown] for p in posts])
+    return f"digest-{user_id}-{hashlib.sha256(contents.encode()).hexdigest()[:16]}"
 
 
 def _epub_to_send(
