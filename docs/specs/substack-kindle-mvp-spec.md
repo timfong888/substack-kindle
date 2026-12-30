@@ -42,7 +42,8 @@ Times are epoch milliseconds, UTC. Convex ids are opaque strings.
 | `kindleConfirmedAt` | number | no | cleared when `kindleEmail` changes | `account.confirmKindle` |
 | `digestRequestedAt` | number | no | cleared by `recordDigest` / `markNoDigest` | `account.requestDigest` |
 | `lastDigestAt` | number | no | last digest or empty run | `recordDigest` / `markNoDigest` |
-| `pendingDigest` | `{digestKey: string, postKeys: string[]}` | no | the batch about to be sent; set before the send, cleared by `recordDigest` / `markNoDigest`; a user with one is always a target | `digest:beginDigest` |
+| `pendingDigest` | `{digestKey, posts: {key, hash, title, publication, published}[], note?, remaining?, resumeAfter?}` | no | the batch about to be sent; set before the send, cleared by `recordDigest` / `markNoDigest`; a user with one is always a target | `digest:beginDigest` |
+| `digestCarry` | string (runner's JSON: `{waiting: {<sha256(guid)[:16]>: published ms}, unread: feedUrl[]}`) | no | posts a digest already reported as waiting, and failed feeds no digest has named; replaced on every run that reads feeds | `beginDigest` / `markNoDigest` |
 
 **subscriptions**: `userId` (id → users, many-to-one), `feedUrl` (https, public host), `title`, `addedAt`. At most
 300 per user (`MAX_SUBSCRIPTIONS`). Unique on `(userId, feedUrl)`, enforced in `insert` via index `byUserAndFeed`.
@@ -104,10 +105,10 @@ Runner API (public Convex functions, HMAC-SHA256 over `PIPELINE_SHARED_SECRET`, 
 
 | Function | Signature | Message signed |
 |---|---|---|
-| `digest:targets` | `(issuedAt, signature) → Target[]` where `Target = {userId, sender, kindleEmail, feeds[], deliveredKeys[], lastDigestAt, pendingDigest}` | per `digest.ts` |
+| `digest:targets` | `(issuedAt, signature) → Target[]` where `Target = {userId, sender, kindleEmail, feeds[], deliveredKeys[], lastDigestAt, pendingDigest, digestCarry}` | per `digest.ts` |
 | `digest:recordDigest` | `(userId, digestKey, posts[], issuedAt, signature) → void`; idempotent on `digestKey` | `record-digest:<userId>:<digestKey>:<issuedAt>` |
-| `digest:beginDigest` | `(userId, digestKey, postKeys[], issuedAt, signature) → void`; stores `pendingDigest` | `begin-digest:<userId>:<digestKey>:<issuedAt>` |
-| `digest:markNoDigest` | `(userId, issuedAt, signature) → void`; also clears `pendingDigest` | `no-digest:<userId>:<issuedAt>` |
+| `digest:beginDigest` | `(userId, digestKey, posts[], note?, remaining?, resumeAfter?, carry?, issuedAt, signature) → void`; stores `pendingDigest` and `digestCarry` | `begin-digest:<userId>:<digestKey>:<issuedAt>:<sha256 of the chunks>` (see `digest.ts`) |
+| `digest:markNoDigest` | `(userId, resumeAfter?, carry?, issuedAt, signature) → void`; stores `digestCarry`; does nothing while a digest is pending | `no-digest:<userId>:<issuedAt>`, then `:resume-after:<sha256>` and `:carry:<sha256>` for each one sent (also on `beginDigest`) |
 
 Runner (Python, all I/O injected):
 
@@ -119,15 +120,17 @@ main(env: Mapping[str, str] | None = None) -> int              # exit 0 unless r
 
 Per target, synchronously and in order: check distinct local parts → fetch each feed with `safe_http_get` (https,
 public addresses only, ≤3 redirects, each hop re-checked, 20 s timeout) → keep posts from the last 7 days not in
-`deliveredKeys`, newest first, at most 25 → if the target has a `pendingDigest`, replace that set with exactly its
-`postKeys` (new posts wait for the next digest) → if none, `markNoDigest` → else, for a new batch, compute
-`digestKey = digest-<userId>-<sha256(guids)[:16]>` and call `beginDigest` (a pending batch reuses its key) → build
-EPUB → `send` via Resend with `idempotency_key = digestKey` (Resend's 409 for an already-used key is treated as
-`AlreadySent`, i.e. success) → `recordDigest`.
+`deliveredKeys`, oldest first, at most 25 (the rest wait, while still inside the 7 days) → if none,
+`markNoDigest` → else compute `digestKey = digest-<userId>-<sha256(posts)[:16]>` (over each post's guid, title, publication and text), store each post's text
+(`newsletterText:signedStore`) and call `beginDigest` → build EPUB, whose first page says how many posts are new,
+held over from an earlier digest, included and waiting, which feed hosts could not be read, and how many feeds the
+time budget left for the next pass → `send` via Resend with `idempotency_key = digestKey` (Resend's 409 for an already-used key is treated as
+`AlreadySent`, i.e. success) → `recordDigest`. A target with a `pendingDigest` reads no feeds: it is rebuilt from the stored text under the same
+key, and a chunk whose text is gone is recorded empty, unsent.
 
 Transaction boundaries: each Convex mutation is one transaction. Send and record are not atomic, so the batch is
 persisted first (`beginDigest`). If the send succeeds and `recordDigest` fails, the next pass rebuilds exactly the
-pending post set under the same key, Resend answers that the key was used (`AlreadySent`), and the runner records
+pending post set from stored text under the same key, Resend answers that the key was used (`AlreadySent`), and the runner records
 the delivery. New posts wait for the following digest. Residual gap: a retry after Resend's 24-hour idempotency
 window sends again (R6).
 

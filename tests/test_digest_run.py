@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import random
 import zipfile
 from contextlib import asynccontextmanager
@@ -413,7 +414,7 @@ def test_texts_are_stored_before_the_digest_is_begun_and_the_refs_are_signed():
     # Same vector as web/convex/digest.test.ts.
     ref = {"key": "k", "hash": "h1", "title": 'café "☕"\u2028', "publication": "A"}
     chunk = {"digestKey": "d", "posts": [{**ref, "published": 1798374600123.0}]}
-    vector = "847f1a2e80b123d0ee5c63187d0213e56bcddf179bb47740dbee28c47f5dabba"
+    vector = "223f7c12dd7be7e8e1b742a4e43ffaa7ae2a5c9fb887a92236f3239cba059c2f"
     assert digest_run._chunks_hash([chunk]) == vector
 
 
@@ -801,3 +802,188 @@ def test_send_receives_content_type_from_plan_send():
     call = send.calls[0]
     assert "content_type" in call, "send must receive a content_type kwarg"
     assert call["content_type"] == EPUB_CONTENT_TYPE
+
+
+# ---------------------------------------------------------------- completeness line (SK-13)
+
+
+def _feed(*posts):
+    items = "".join(
+        f"<item><title>{guid}</title><guid>{guid}</guid><pubDate>{date}</pubDate>"
+        f"<description>Body {guid}.</description></item>"
+        for guid, date in posts
+    )
+    return f'<rss version="2.0"><channel><title>A</title>{items}</channel></rss>'.encode()
+
+
+def _front_page(call):
+    with zipfile.ZipFile(BytesIO(call["epub_bytes"])) as book:
+        return book.read("EPUB/frontmatter.xhtml").decode()
+
+
+def test_line_counts_a_duplicate_once_and_a_paid_preview_as_a_post():
+    feed = _feed(
+        ("free", "Mon, 16 Nov 2026 01:00:00 GMT"),
+        ("free", "Mon, 16 Nov 2026 01:00:00 GMT"),
+        ("paid-preview", "Mon, 16 Nov 2026 02:00:00 GMT"),
+    )
+    convex, send = FakeConvex([_target(deliveredKeys=[])]), FakeSender()
+    _run(convex, send, {"https://a.example.com/feed": feed})
+
+    line = "2 new since your last digest, 2 included"
+    assert line in _front_page(send.calls[0])
+    assert convex.mutations[0][1]["note"] == line
+
+
+def test_line_names_a_failed_feed_by_host_and_keeps_its_token_out(capsys):
+    broken = "https://b.example.com/feed?token=private-value"
+    convex = FakeConvex([_target(feedUrls=["https://a.example.com/feed", broken])])
+    send = FakeSender()
+    _run(convex, send, {"https://a.example.com/feed": FEED_A, broken: b"<html>"})
+
+    page = _front_page(send.calls[0])
+    assert "Could not read: b.example.com" in page and "private-value" not in page
+    assert "b.example.com" not in capsys.readouterr().err
+
+
+def test_posts_beyond_the_cap_wait_and_go_next_time_in_order():
+    feed = _feed(*[(f"p{i:02}", f"Mon, 16 Nov 2026 00:{i:02}:00 GMT") for i in range(30)])
+    feeds = {"https://a.example.com/feed": feed}
+    convex, send = FakeConvex([_target(deliveredKeys=[])]), FakeSender()
+    _run(convex, send, feeds)
+
+    first = [ref["key"] for ref in convex.mutations[0][1]["posts"]]
+    assert first == [f"p{i:02}" for i in range(25)]
+    assert "30 new since your last digest, 25 included, 5 waiting" in _front_page(send.calls[0])
+
+    convex.targets, convex.mutations = [_target(deliveredKeys=first)], []
+    _run(convex, send, feeds)
+    assert [r["key"] for r in convex.mutations[0][1]["posts"]] == [f"p{i}" for i in range(25, 30)]
+
+
+def test_a_replayed_digest_shows_the_line_it_was_begun_with():
+    convex, send = FakeConvex([]), FakeSender()
+    note = "7 new since your last digest, 1 included, 6 waiting"
+    pending = {"digestKey": "saved", "posts": [convex.stored("kept")], "note": note}
+    convex.targets = [_target(pendingDigest=pending)]
+    _run(convex, send, NO_FEEDS)
+
+    assert note in _front_page(send.calls[0])
+
+
+class StatefulConvex(FakeConvex):
+    """One user whose state moves between runs the way web/convex/digest.ts moves it."""
+
+    def __init__(self, feed_urls):
+        super().__init__([_target(feedUrls=feed_urls, deliveredKeys=[])])
+        self.lose_records = 0
+
+    def mutation(self, path, args):
+        super().mutation(path, args)
+        user = self.targets[0]
+        if path == "digest:recordDigest":
+            if self.lose_records:
+                self.lose_records -= 1
+                raise RuntimeError("not committed")
+            user["deliveredKeys"] += [p["key"] for p in args["posts"]]
+            user["feedResumeAfter"] = user.pop("pendingDigest").get("resumeAfter")
+            return
+        user["digestCarry"] = args.get("carry")
+        if path == "digest:beginDigest":
+            names = ("digestKey", "posts", "note", "resumeAfter")
+            user["pendingDigest"] = {k: args[k] for k in names if k in args}
+        else:
+            user["feedResumeAfter"] = args.get("resumeAfter")
+
+
+def _posts(prefix, count, day=16):
+    return [(f"{prefix}{i:02}", f"Mon, {day} Nov 2026 00:{i:02}:00 GMT") for i in range(count)]
+
+
+def _lines(convex, runs, now=NOW):
+    """Run once per feed set and return the first-page line of each run, None if unsent."""
+    lines = []
+    for feeds in runs:
+        send = FakeSender()
+        run_digests(
+            convex=convex, secret=SECRET, http_get=feeds.__getitem__, send=send, now=now,
+            clock=lambda: now,
+        )
+        page = _front_page(send.calls[0]) if send.calls else None
+        lines.append(page and page.split("<h4>")[1].split("</h4>")[0])
+    return lines
+
+
+A, B = "https://a.example.com/feed", "https://b.example.com/feed"
+FIRST_OVERFLOW = "30 new since your last digest, 25 included, 5 waiting"
+
+
+def test_posts_already_reported_as_waiting_are_not_counted_as_new_again():
+    old = _posts("p", 30)
+    late = ("late", "Tue, 17 Nov 2026 01:00:00 GMT")
+    quiet, busy = StatefulConvex([A]), StatefulConvex([A])
+
+    assert _lines(quiet, [{A: _feed(*old)}] * 3) == [
+        FIRST_OVERFLOW, "0 new since your last digest, 5 held over, 5 included", None,
+    ]
+    assert _lines(busy, [{A: _feed(*old)}, {A: _feed(*old, late)}]) == [
+        FIRST_OVERFLOW, "1 new since your last digest, 5 held over, 6 included",
+    ]
+
+
+def test_held_over_posts_stay_held_over_through_a_replay_and_a_failing_feed():
+    full = {A: _feed(*_posts("p", 30)), B: _feed()}
+    a_down = {A: b"<html>", B: _feed(("b-new", "Tue, 17 Nov 2026 01:00:00 GMT"))}
+    convex = StatefulConvex([A, B])
+    convex.lose_records = 1
+
+    assert _lines(convex, [full, a_down, a_down, full]) == [
+        FIRST_OVERFLOW,
+        FIRST_OVERFLOW,  # the replay
+        "1 new since your last digest, 1 included. Could not read: a.example.com",
+        "0 new since your last digest, 5 held over, 5 included",
+    ]
+    delivered = convex.targets[0]["deliveredKeys"]
+    assert len(delivered) == len(set(delivered)) == 31
+
+
+def test_a_sliced_pass_keeps_counts_right_and_says_what_is_unchecked(monkeypatch):
+    monkeypatch.setattr(digest_run, "_USER_FEED_BUDGET", 0)
+    feeds = {A: _feed(*_posts("a", 30)), B: _feed(*_posts("b", 3))}
+
+    assert _lines(StatefulConvex([A, B]), [feeds] * 3) == [
+        f"{FIRST_OVERFLOW}. Not checked yet: 1 feed",
+        "3 new since your last digest, 3 included",
+        "0 new since your last digest, 5 held over, 5 included. Not checked yet: 1 feed",
+    ]
+
+
+def test_a_feed_that_failed_in_an_earlier_slice_is_named_once(monkeypatch):
+    monkeypatch.setattr(digest_run, "_USER_FEED_BUDGET", 0)
+    feeds = {A: b"<html>", B: _feed(*_posts("b", 30))}
+
+    assert _lines(StatefulConvex([A, B]), [feeds, feeds]) == [
+        None, f"{FIRST_OVERFLOW}. Could not read: a.example.com",
+    ]
+
+
+def test_a_failure_nobody_was_told_about_is_dropped_once_the_feed_reads_again():
+    broken = {A: _feed(), B: b"<html>"}
+    fixed = {A: _feed(*_posts("a", 1)), B: _feed()}
+
+    assert _lines(StatefulConvex([A, B]), [broken, fixed]) == [
+        None, "1 new since your last digest, 1 included",
+    ]
+
+
+def test_the_carried_state_forgets_posts_that_left_the_window_and_holds_no_ids():
+    convex = StatefulConvex([A])
+    _lines(convex, [{A: _feed(*_posts("p", 30))}])
+    begun = convex.mutations[0][1]
+    assert len(json.loads(begun["carry"])["waiting"]) == 5 and "p29" not in begun["carry"]
+    issued, digest = int(begun["issuedAt"]), hashlib.sha256(begun["carry"].encode()).hexdigest()
+    signed = f"begin-digest:user1:{begun['digestKey']}:{issued}:{digest_run._chunks_hash([begun])}"
+    assert begun["signature"] == sign(SECRET, f"{signed}:carry:{digest}")
+
+    _lines(convex, [{A: _feed()}], now=datetime(2026, 11, 25, tzinfo=UTC))
+    assert convex.targets[0]["digestCarry"] is None
