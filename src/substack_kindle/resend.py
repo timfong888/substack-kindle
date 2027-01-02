@@ -48,8 +48,13 @@ def send_epub(
     subject: str = DEFAULT_SUBJECT,
     text_body: str = DEFAULT_TEXT_BODY,
     idempotency_key: str | None = None,
+    content_type: str = EPUB_CONTENT_TYPE,
 ) -> SendResult:
-    """Email ``epub_bytes`` to ``to`` from the whitelist sender ``from_`` via Resend."""
+    """Email ``epub_bytes`` to ``to`` from the whitelist sender ``from_`` via Resend.
+
+    ``content_type`` should be ``EPUB_CONTENT_TYPE`` for a plain EPUB or
+    ``ZIP_CONTENT_TYPE`` when ``plan_send`` compressed the payload into a ZIP.
+    """
     payload = {
         "from": from_,
         "to": [to],
@@ -60,7 +65,7 @@ def send_epub(
             {
                 "filename": filename,
                 "content": base64.b64encode(epub_bytes).decode("ascii"),
-                "content_type": EPUB_CONTENT_TYPE,
+                "content_type": content_type,
             }
         ],
     }
